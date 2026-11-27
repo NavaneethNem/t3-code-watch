@@ -1,8 +1,14 @@
 """Shared T3 thread-projection helpers."""
 
+import re
 from datetime import datetime, timezone
 
 ACTIVE_STATUSES = frozenset(("running", "starting", "preparing", "queued", "waiting"))
+THREAD_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,199}\Z")
+
+
+def valid_thread_id(value):
+    return isinstance(value, str) and THREAD_ID.fullmatch(value) is not None and ".." not in value
 
 
 def parse_utc(value):

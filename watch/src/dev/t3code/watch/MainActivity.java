@@ -11,6 +11,7 @@ import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.text.LineBreaker;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -18,6 +19,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.format.DateFormat;
 import android.util.Base64;
 import android.view.Gravity;
@@ -43,7 +45,9 @@ import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import javax.net.ssl.SSLException;
@@ -58,16 +62,18 @@ public final class MainActivity extends Activity {
     private static final int CYAN = 0xff8cdfff;
     private static final int AMBER = 0xffffcf83;
     private static final int RED = 0xffffb1ad;
+    private static final int USER_BUBBLE = 0xff1b3549;
     private static final long REFRESH_MS = 12_000;
     private static final int REQ_NOTIF_PERMISSION = 41;
 
     private enum Screen {
-        START, PAIR, REPLACE_PAIRING, HOME, REQUESTS, REVIEW, CONFIRM, THREADS, THREAD,
+        START, PAIR, REPLACE_PAIRING, HOME, REQUESTS, REVIEW, CONFIRM, THREADS, THREAD, MESSAGES,
         PERMISSIONS, CONFIRM_PERMISSION, PROVIDERS, MODELS, THINKING, CONFIRM_MODEL, SETTINGS, ALERTS, FORGET
     }
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Runnable poll = () -> refresh(false);
+    private final Runnable chatPoll = this::refreshMessages;
     private PairingStore store;
     private Screen screen = Screen.START;
     private ScrollView scroll;
@@ -80,6 +86,7 @@ public final class MainActivity extends Activity {
     private String pendingOpenApprovalId;
     private boolean pendingOpenLimits;
     private ThreadItem selectedThread;
+    private Chat chat;
     private ProviderItem selectedProvider;
     private ModelItem selectedModel;
     private String pendingMode = "";
@@ -139,6 +146,9 @@ public final class MainActivity extends Activity {
             render(scroll != null ? scroll.getScrollY() : 0);
         }
         refresh(false);
+        if (screen == Screen.MESSAGES) {
+            refreshMessages();
+        }
     }
 
     @Override
@@ -146,6 +156,7 @@ public final class MainActivity extends Activity {
         started = false;
         syncActiveReviewId();
         ui.removeCallbacks(poll);
+        ui.removeCallbacks(chatPoll);
         super.onStop();
     }
 
@@ -202,10 +213,11 @@ public final class MainActivity extends Activity {
                 break;
             case PROVIDERS:
             case PERMISSIONS:
+            case MESSAGES:
                 navigate(Screen.THREAD);
                 break;
             case THREAD:
-                navigate(activeThreadsCount() > 1 ? Screen.THREADS : Screen.HOME);
+                navigate(visibleThreadCount() > 1 ? Screen.THREADS : Screen.HOME);
                 break;
             case CONFIRM:
                 navigate(Screen.REVIEW);
@@ -444,6 +456,7 @@ public final class MainActivity extends Activity {
         pendingOpenApprovalId = null;
         pendingOpenLimits = false;
         selectedThread = null;
+        chat = null;
         selectedProvider = null;
         selectedModel = null;
         pendingMode = "";
@@ -531,13 +544,69 @@ public final class MainActivity extends Activity {
                 && snapshot != null && threadsAvailable() && !threadSelectionCurrent()) {
             notice = "That thread is no longer active.";
             navigate(Screen.THREADS);
-        } else if (!busy && (manual || requestsChanged
+        } else if (!busy && screen != Screen.MESSAGES && (manual || requestsChanged
                 || ((screen == Screen.HOME || screen == Screen.THREADS || isThreadSubscreen(screen)) && threadsChanged)
                 || (screen == Screen.HOME && limitsChanged)
                 || connectionChanged || wasConnected != fresh())) {
             render(scroll.getScrollY());
         }
         schedulePoll();
+    }
+
+    private void openMessages() {
+        chat = new Chat(selectedThread);
+        navigate(Screen.MESSAGES);
+        refreshMessages();
+    }
+
+    private void refreshMessages() {
+        Chat requested = chat;
+        BridgeClient active = client;
+        if (!started || requested == null || active == null || requested.loading || requested.readOnly) {
+            return;
+        }
+        ui.removeCallbacks(chatPoll);
+        requested.loading = true;
+        worker.execute(() -> {
+            try {
+                JSONObject snapshot = active.messages(requested.thread.id);
+                onUi(() -> finishMessages(requested, snapshot, "", false));
+            } catch (BridgeClient.HttpError error) {
+                boolean readOnly = "chat_pairing_required".equals(error.code);
+                String message = readOnly ? "Messages require a standard pairing." : commonHttpMessage(error, false);
+                if (message == null) {
+                    message = error.status == 404 ? "Chat unavailable for this thread."
+                            : "Can’t refresh messages.";
+                }
+                String detail = message;
+                boolean clear = error.status == 401 || error.status == 403 || error.status == 404;
+                onUi(() -> {
+                    requested.readOnly = readOnly;
+                    finishMessages(requested, null, detail, clear);
+                });
+            } catch (Exception error) {
+                onUi(() -> finishMessages(requested, null, "Can’t refresh messages.", false));
+            }
+        });
+    }
+
+    private void finishMessages(Chat requested, JSONObject snapshot, String error, boolean clear) {
+        if (chat != requested || screen != Screen.MESSAGES) {
+            return;
+        }
+        requested.loading = false;
+        JSONObject next = snapshot != null || clear ? snapshot : requested.snapshot;
+        if (!comparable(next, "messages").equals(comparable(requested.snapshot, "messages"))
+                || !comparable(next, "has_older").equals(comparable(requested.snapshot, "has_older"))
+                || !error.equals(requested.error)) {
+            boolean follow = requested.snapshot == null || !scroll.canScrollVertically(1);
+            requested.snapshot = next;
+            requested.error = error;
+            render(follow ? -1 : scroll.getScrollY());
+        }
+        if (started && !requested.readOnly) {
+            ui.postDelayed(chatPoll, REFRESH_MS);
+        }
     }
 
     private static boolean isThreadSubscreen(Screen current) {
@@ -628,7 +697,7 @@ public final class MainActivity extends Activity {
         return fresh() && string(state, "threads_error").isEmpty();
     }
 
-    private int activeThreadsCount() {
+    private int visibleThreadCount() {
         JSONArray threads = state == null ? null : state.optJSONArray("threads");
         if (!threadsAvailable() || threads == null) {
             return 0;
@@ -642,7 +711,7 @@ public final class MainActivity extends Activity {
         return count;
     }
 
-    private ThreadItem singleActiveThread() {
+    private ThreadItem singleVisibleThread() {
         JSONArray threads = state == null ? null : state.optJSONArray("threads");
         if (!threadsAvailable() || threads == null) {
             return null;
@@ -951,6 +1020,11 @@ public final class MainActivity extends Activity {
     }
 
     private void navigate(Screen next) {
+        boolean leavingChat = screen == Screen.MESSAGES && next != Screen.MESSAGES;
+        if (leavingChat) {
+            chat = null;
+            ui.removeCallbacks(chatPoll);
+        }
         if (screen == Screen.HOME && scroll != null) {
             homeScroll = scroll.getScrollY();
         }
@@ -986,6 +1060,8 @@ public final class MainActivity extends Activity {
         boolean round = getResources().getConfiguration().isScreenRound();
         if (screen == Screen.PAIR) {
             panel.setPadding(dp(round ? 28 : 20), dp(round ? 26 : 20), dp(round ? 28 : 20), dp(round ? 28 : 24));
+        } else if (screen == Screen.MESSAGES) {
+            panel.setPadding(dp(round ? 30 : 18), dp(4), dp(round ? 30 : 18), dp(round ? 30 : 12));
         } else {
             panel.setPadding(dp(round ? 30 : 20), dp(round ? 36 : 24), dp(round ? 30 : 20), dp(round ? 46 : 28));
         }
@@ -1018,6 +1094,9 @@ public final class MainActivity extends Activity {
             case THREAD:
                 showThread(panel);
                 break;
+            case MESSAGES:
+                showMessages(panel);
+                break;
             case PERMISSIONS:
                 showPermissions(panel);
                 break;
@@ -1046,7 +1125,23 @@ public final class MainActivity extends Activity {
                 showForget(panel);
                 break;
         }
-        setContentView(scroll);
+        if (screen == Screen.MESSAGES) {
+            LinearLayout conversation = new LinearLayout(this);
+            conversation.setOrientation(LinearLayout.VERTICAL);
+            conversation.setBackgroundColor(BACKGROUND);
+            conversation.setPadding(0, dp(round ? 15 : 4), 0, 0);
+            String title = threadTitle(chat.thread);
+            Button back = button(conversation, "‹  " + title, BACKGROUND, INK, this::goBack);
+            back.setSingleLine(true);
+            back.setEllipsize(TextUtils.TruncateAt.END);
+            back.setContentDescription("Back to thread. " + title);
+            LinearLayout.LayoutParams header = (LinearLayout.LayoutParams) back.getLayoutParams();
+            header.setMargins(dp(round ? 24 : 12), 0, dp(round ? 24 : 12), 0);
+            conversation.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+            setContentView(conversation);
+        } else {
+            setContentView(scroll);
+        }
         if (screen != Screen.PAIR) {
             scroll.requestFocus();
         } else {
@@ -1054,7 +1149,9 @@ public final class MainActivity extends Activity {
             panel.requestFocus();
         }
         ScrollView rendered = scroll;
-        if (scrollY > 0) {
+        if (scrollY < 0) {
+            rendered.post(() -> rendered.scrollTo(0, panel.getHeight()));
+        } else if (scrollY > 0) {
             rendered.post(() -> rendered.scrollTo(0, scrollY));
         }
     }
@@ -1127,12 +1224,12 @@ public final class MainActivity extends Activity {
         String approvals = count == 0 ? "Command approvals" : count == 1 ? "1 command to review" : count + " commands to review";
         button(panel, approvals, count == 0 ? SURFACE : AMBER, count == 0 ? INK : BACKGROUND,
                 () -> navigate(Screen.REQUESTS));
-        int threadCount = activeThreadsCount();
-        ThreadItem singleThread = threadCount == 1 ? singleActiveThread() : null;
+        int threadCount = visibleThreadCount();
+        ThreadItem singleThread = threadCount == 1 ? singleVisibleThread() : null;
         String threadsLabel = singleThread != null
                 ? "Thread · " + (singleThread.modelSummary().isEmpty()
                         ? modeShortLabel(singleThread.runtimeMode) : singleThread.modelSummary())
-                : threadCount > 1 ? "Threads (" + threadCount + " active)" : "Threads";
+                : "Threads";
         button(panel, threadsLabel, SURFACE, INK, () -> {
             notice = "";
             if (singleThread != null) {
@@ -1318,20 +1415,25 @@ public final class MainActivity extends Activity {
         }
         JSONArray threads = state == null ? null : state.optJSONArray("threads");
         if (!threadsAvailable() || threads == null) {
-            center(panel, connectionError.isEmpty() ? "Waiting for active threads…" : connectionError, 13, AMBER);
+            center(panel, connectionError.isEmpty() ? "Waiting for threads…" : connectionError, 13, AMBER);
             if (fresh() && !string(state, "threads_error").isEmpty()) {
-                center(panel, "T3 Code couldn’t load active threads.", 13, MUTED);
+                center(panel, "T3 Code couldn’t load threads.", 13, MUTED);
             }
         } else {
             int visible = 0;
+            boolean recentHeading = false;
             for (int i = 0; i < threads.length(); i++) {
                 ThreadItem thread = ThreadItem.from(threads.optJSONObject(i));
                 if (thread == null) {
                     continue;
                 }
+                if (thread.recent && !recentHeading) {
+                    gap(panel, 6);
+                    left(panel, "Recent threads", 12, MUTED).setAccessibilityHeading(true);
+                    recentHeading = true;
+                }
                 visible++;
-                button(panel, thread.title.isEmpty() ? "Untitled thread" : display(thread.title),
-                        SURFACE, INK, () -> {
+                button(panel, threadTitle(thread), SURFACE, INK, () -> {
                             notice = "";
                             selectedThread = thread;
                             navigate(Screen.THREAD);
@@ -1343,7 +1445,7 @@ public final class MainActivity extends Activity {
                 gap(panel, 5);
             }
             if (visible == 0) {
-                center(panel, "No active threads", 13, MUTED);
+                center(panel, "No threads yet", 13, MUTED);
             }
         }
         button(panel, refreshing ? "Refreshing…" : "Refresh", SURFACE, INK, () -> refresh(true));
@@ -1357,8 +1459,7 @@ public final class MainActivity extends Activity {
             button(panel, "Back", SURFACE, INK, () -> navigate(Screen.HOME));
             return;
         }
-        center(panel, selectedThread.title.isEmpty() ? "Untitled thread" : display(selectedThread.title), 13, MUTED)
-                .setMaxLines(2);
+        center(panel, threadTitle(selectedThread), 13, MUTED).setMaxLines(2);
         String modelText = selectedThread.modelSummary().isEmpty() ? "Unknown" : selectedThread.modelSummary();
         String statusLine = (selectedThread.working ? "● Working · " : "") + modelText
                 + " · " + modeShortLabel(selectedThread.runtimeMode);
@@ -1368,7 +1469,8 @@ public final class MainActivity extends Activity {
             center(panel, notice, 13, CYAN);
         }
         gap(panel, 5);
-        button(panel, "Model & thinking", CYAN, BACKGROUND, () -> {
+        button(panel, "Messages", CYAN, BACKGROUND, this::openMessages);
+        button(panel, "Model & thinking", SURFACE, INK, () -> {
             notice = "";
             navigate(Screen.PROVIDERS);
         });
@@ -1376,7 +1478,94 @@ public final class MainActivity extends Activity {
             notice = "";
             navigate(Screen.PERMISSIONS);
         });
-        button(panel, activeThreadsCount() > 1 ? "Choose thread" : "Back to limits", SURFACE, INK, this::goBack);
+        button(panel, visibleThreadCount() > 1 ? "Choose thread" : "Back to limits", SURFACE, INK, this::goBack);
+    }
+
+    private static String threadTitle(ThreadItem thread) {
+        return thread.title.isEmpty() ? "Untitled thread" : display(thread.title);
+    }
+
+    private void showMessages(LinearLayout panel) {
+        if (chat.snapshot == null) {
+            if (chat.error.isEmpty()) {
+                center(panel, "Loading messages…", 13, MUTED);
+            }
+        } else {
+            showMessageBubbles(panel);
+        }
+        if (!chat.error.isEmpty()) {
+            center(panel, chat.error, 12, AMBER);
+            if (!chat.readOnly) {
+                button(panel, "Retry", SURFACE, INK, this::refreshMessages);
+            }
+        }
+    }
+
+    private void showMessageBubbles(LinearLayout panel) {
+        JSONArray messages = chat.snapshot.optJSONArray("messages");
+        if (messages.length() == 0) {
+            center(panel, "No messages yet", 13, MUTED);
+            return;
+        }
+        if (chat.snapshot.optBoolean("has_older")) {
+            center(panel, "Recent messages", 12, MUTED);
+            gap(panel, 8);
+        }
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject message = messages.optJSONObject(i);
+            String role = string(message, "role");
+            String id = string(message, "id");
+            String body = string(message, "text");
+            if (!id.isEmpty() && !body.isEmpty() && ("user".equals(role) || "assistant".equals(role))) {
+                chatBubble(panel, id, "user".equals(role), body);
+            }
+        }
+    }
+
+    private void chatBubble(LinearLayout panel, String id, boolean user, String body) {
+        Chat current = chat;
+        boolean expanded = current.expanded.contains(id);
+        LinearLayout bubble = new LinearLayout(this);
+        bubble.setOrientation(LinearLayout.VERTICAL);
+        bubble.setPadding(dp(10), dp(7), dp(10), dp(8));
+        bubble.setBackground(shape(user ? USER_BUBBLE : SURFACE, 14));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.setMarginStart(user ? dp(16) : 0);
+        params.setMarginEnd(user ? 0 : dp(7));
+        params.bottomMargin = dp(6);
+        panel.addView(bubble, params);
+
+        String author = user ? "You" : "Agent";
+        TextView caption = left(bubble, author, 11, user ? CYAN : MUTED);
+        caption.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        caption.setSingleLine(true);
+        caption.setEllipsize(TextUtils.TruncateAt.END);
+        gap(bubble, 3);
+        TextView text = left(bubble, body, 13, INK);
+        text.setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE);
+        if (!expanded) {
+            text.setMaxLines(4);
+            text.setEllipsize(TextUtils.TruncateAt.END);
+        }
+        text.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            android.text.Layout layout = text.getLayout();
+            boolean clipped = layout != null && layout.getLineCount() > 0
+                    && layout.getEllipsisCount(layout.getLineCount() - 1) > 0;
+            if (expanded || clipped) {
+                caption.setText(author + (expanded ? "  ▴" : "  ▾"));
+                text.setOnClickListener(tapped -> {
+                    if (chat != current) {
+                        return;
+                    }
+                    if (expanded) {
+                        current.expanded.remove(id);
+                    } else {
+                        current.expanded.add(id);
+                    }
+                    render(Math.min(scroll.getScrollY(), bubble.getTop()));
+                });
+            }
+        });
     }
 
     private void showPermissions(LinearLayout panel) {
@@ -1841,6 +2030,19 @@ public final class MainActivity extends Activity {
         return modeLabel(mode);
     }
 
+    private static final class Chat {
+        final ThreadItem thread;
+        final Set<String> expanded = new HashSet<>();
+        JSONObject snapshot;
+        String error = "";
+        boolean loading;
+        boolean readOnly;
+
+        Chat(ThreadItem thread) {
+            this.thread = thread;
+        }
+    }
+
     private static final class ThreadItem {
         final String id;
         final String title;
@@ -1854,6 +2056,7 @@ public final class MainActivity extends Activity {
         final String thinkingLabel;
         final java.util.Set<String> disabledProviders;
         final boolean working;
+        final boolean recent;
 
         private ThreadItem(JSONObject value) {
             id = string(value, "id");
@@ -1878,6 +2081,7 @@ public final class MainActivity extends Activity {
             }
             disabledProviders = disabled;
             working = value != null && value.optBoolean("working", false);
+            recent = value != null && value.optBoolean("recent", false);
         }
 
         static ThreadItem from(JSONObject value) {

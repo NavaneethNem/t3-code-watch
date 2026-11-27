@@ -1,5 +1,6 @@
 package dev.t3code.watch;
 
+import android.net.Uri;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -73,6 +74,14 @@ final class BridgeClient {
         JSONObject response = request("/v1/state", enrollment.token, null);
         if (response.optJSONArray("usage") == null || response.optJSONArray("approvals") == null) {
             throw new IOException("Invalid bridge response");
+        }
+        return response;
+    }
+
+    JSONObject messages(String threadId) throws Exception {
+        JSONObject response = request("/v1/threads/messages/" + Uri.encode(threadId), enrollment.token, null);
+        if (response.optJSONArray("messages") == null) {
+            throw new IOException("Invalid messages response");
         }
         return response;
     }

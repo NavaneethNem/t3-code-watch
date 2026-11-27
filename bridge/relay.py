@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .credentials import HEX
 from .host import write_private
-from .server import MAX_REQUEST as MAX_BODY, ROUTES, error
+from .server import MAX_REQUEST as MAX_BODY, error, route_method
 
 LOG = logging.getLogger("t3-watch-bridge")
 REQUEST_CONTEXT = b"t3-watch-relay:v1:request"
@@ -200,8 +200,11 @@ class Relay:
             token = request.get("token")
             body = request.get("body")
             if (not isinstance(ident, str) or not FRAME_ID.fullmatch(ident) or type(issued) is not int
-                    or not isinstance(path, str) or path not in ROUTES or not isinstance(token, str)
+                    or not isinstance(path, str) or not isinstance(token, str)
                     or not HEX.fullmatch(token) or (body is not None and not isinstance(body, dict))):
+                return None
+            method = route_method(path)
+            if method is None:
                 return None
             now = int(time.time())
             if abs(now - issued) > CLOCK_WINDOW:
@@ -215,7 +218,6 @@ class Relay:
         except (ValueError, TypeError, UnicodeError, InvalidTag, RecursionError):
             return None
 
-        method = ROUTES[path]
         try:
             status, data = self.bridge.handle(
                 method, path, token, body,

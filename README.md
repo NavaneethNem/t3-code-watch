@@ -1,6 +1,6 @@
 # T3 Code Watch
 
-A standalone Wear OS companion app, Linux host bridge, and zero-knowledge Cloudflare Worker relay for [T3 Code](https://github.com/pingdotgg/t3code). Monitor live model quota limits, review and approve shell commands, receive local wrist alerts, and switch thread models/thinking levels and runtime permissions from anywhere over Wi-Fi or LTE.
+A standalone Wear OS companion app, Linux host bridge, and zero-knowledge Cloudflare Worker relay for [T3 Code](https://github.com/pingdotgg/t3code). Read thread messages, monitor live model quota limits, review and approve shell commands, receive local wrist alerts, and manage thread models and permissions over Wi-Fi or LTE.
 
 <p align="center">
   <img src="watch-preview/home.png" width="170" alt="Connected home screen showing pending approval">
@@ -14,6 +14,7 @@ A standalone Wear OS companion app, Linux host bridge, and zero-knowledge Cloudf
 - **Remote command approvals:** Review pending `command` requests (`kind=command`, `status=pending`, `live`) showing the exact sanitized command text (control characters visibly escaped) and session workspace `cwd`, with mandatory two-step **Approve once** / **Deny command** confirmation and `409` stale-request protection.
 - **Local Wear OS notifications (no Firebase required):** Receive high-importance wrist alerts whenever the Tile, watch-face complication, open app, or 15-minute `JobScheduler` background sync sees a new pending command approval or a provider quota window newly crossing **90% used** (deduplicated per reset cycle; auto-cancels cleared approvals; tapping opens **Review command** directly).
 - **Live quota dashboard, Tile & Complication:** Track Session, 5-hour, and Weekly usage percentages and reset times across active providers (including Codex and zero-turn read-only Antigravity `/usage` probing), plus a dedicated **T3 Code Status** Tile and `SHORT_TEXT` / `LONG_TEXT` watch-face complication.
+- **Thread chat:** Read recent user and agent messages from active and recently settled threads. The chat opens at the newest message and refreshes while you read.
 - **Thread management from your wrist:** Inspect active threads (`Working`, model, thinking level, permission mode), switch **Supervised / Auto-accept edits / Full access** (`thread.runtime-mode.set`), and switch **Provider → Model → Thinking level** (`provider.switch`) for the next turn.
 - **Zero-knowledge remote relay:** Connect over watch Wi-Fi or LTE through a private Cloudflare Worker Durable Object (`t3-watch-relay`) using ephemeral `AES-256-GCM` keys wrapped in `RSA-OAEP-3072` — zero open inbound router ports, VPNs, or plaintext exposure on Cloudflare. Also supports direct pinned-TLS pairing on a local LAN or Tailscale IP.
 
@@ -136,8 +137,14 @@ Alerts are generated **100% locally on the watch** (zero Firebase or external pu
 ### Command approvals
 Open **Command approvals** to inspect pending shell requests (`kind=command`, `status=pending`, `live`). Control characters in commands and paths are escaped visibly before you confirm **Approve once** or **Deny command** on a separate confirmation screen. Non-command prompts and entries without verifiable command text cannot be approved from the watch.
 
+### Thread messages
+
+Open **Threads**, choose an active or recently settled thread, and tap **Messages**. The chat shows up to 16 recent user and agent messages and refreshes about every 12 seconds while open. Tap a long bubble to expand it. Older history and the full text of long replies are available in T3 Code.
+
+Messages require a standard watch pairing. For an existing installation, update both the host bridge and the watch APK. The existing relay can carry messages without a Worker update.
+
 ### Threads, permissions, models & thinking level
-Tap **Threads** on the home screen (opens directly if only one active thread exists) to switch:
+Tap **Threads** on the home screen (opens directly if only one thread is listed) to switch:
 - **Model & thinking:** Drill down **Provider → Model → Thinking level** and confirm to dispatch `provider.switch` for the next turn.
 - **Permissions:** Switch **Supervised**, **Auto-accept edits**, or **Full access** with two-step confirmation (`thread.runtime-mode.set`).
 
@@ -164,10 +171,11 @@ When Antigravity (`agy`) is installed and signed in with personal OAuth in its d
 
 ## Security & Privacy Model
 
-- **Credential isolation, 1-year expiry & `--read-only` scope:** Watch tokens are generated on-device (`256-bit` random), encrypted on the watch with **Android Keystore**, and stored on the host solely as `SHA-256` digests in `~/.local/state/t3-watch-bridge/devices.sqlite` (`0600`). Paired credentials expire after **1 year (`365` days)** by default (tracked in `t3-watchctl devices` and revocable early via `t3-watchctl revoke ID_OR_LABEL`). Optional `--read-only` (`ro`) pairings allow `GET /v1/state` quota/status reads while blocking all mutating `POST` requests with `403` (`watch_read_only`). The host's scoped T3 token (`orchestration:read`, `orchestration:operate`) never leaves the host.
+- **Credential isolation, 1-year expiry & `--read-only` scope:** Watch tokens are generated on-device (`256-bit` random), encrypted on the watch with **Android Keystore**, and stored on the host solely as `SHA-256` digests in `~/.local/state/t3-watch-bridge/devices.sqlite` (`0600`). Paired credentials expire after **1 year (`365` days)** by default (tracked in `t3-watchctl devices` and revocable early via `t3-watchctl revoke ID_OR_LABEL`). Optional `--read-only` (`ro`) pairings can read `GET /v1/state`. Conversation reads and changes require a standard pairing. The host's scoped T3 token (`orchestration:read`, `orchestration:operate`) never leaves the host.
+- **Conversation data:** The chat endpoint reads the selected thread on demand. It returns bounded user and agent message text through the same pinned TLS or end-to-end encrypted relay connection. The watch holds the messages in memory while the chat is open.
 - **Zero-knowledge relay & `POST` replay protection:** [`relay/worker.mjs`](relay/worker.mjs) enforces separate constant-time bearer tokens (`crypto.subtle.timingSafeEqual`) for host and watch callers—`WATCH_HOST_ACCESS` on the bridge's `GET /host` WebSocket and `WATCH_CLIENT_ACCESS` (delivered during pairing as `relay_access`) on watch `POST /v1/rpc` requests, returning `404` otherwise—and forwards opaque encrypted packets. Inner payloads use ephemeral `AES-256-GCM` keys wrapped in the host's `RSA-OAEP-3072` public key with separate domain-separation AADs (`t3-watch-relay:v1:request` / `t3-watch-relay:v1:response`), a `±120s` clock-skew guard, and per-UUID `POST` replay protection (`409` `relay_replay`) across the `240s` acceptance window.
 - **SPKI `public_key_pin` LAN pinning & key-preserving renewal:** Direct LAN/Tailscale connections pin the `SHA-256` SubjectPublicKeyInfo hash (`public_key_pin`) of the bridge's ECDSA P-256 keypair (legacy `fingerprint` pairings auto-upgrade after a verified sync). Running `t3-watchctl init --renew` re-signs a new 730-day certificate using the existing `bridge.key` so existing watch pins remain valid without re-pairing.
-- **Least-privilege surface & systemd sandboxing:** Only allowlisted routes (`/v1/pair`, `/v1/state`, `/v1/approvals/decision`, `/v1/threads/permissions`, `/v1/threads/model`) are exposed; no general command execution endpoint exists. Local HTTPS accepts only loopback and RFC 1918 / CGNAT IPv4 ranges and defaults to binding `127.0.0.1` once remote relay is configured (unless `--lan` or `--bind` is passed). `t3-watch-bridge.service` runs under `systemd --user` sandboxing (`UMask=0077`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict`, `ReadWritePaths` scoped to bridge state and `$T3CODE_HOME/userdata`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, `LockPersonality=true`).
+- **Least-privilege surface & systemd sandboxing:** The bridge exposes `/v1/pair`, `/v1/state`, `/v1/approvals/decision`, `/v1/threads/messages/<id>`, `/v1/threads/permissions`, and `/v1/threads/model`. Local HTTPS accepts only loopback and RFC 1918 / CGNAT IPv4 ranges and defaults to binding `127.0.0.1` once remote relay is configured unless you pass `--lan` or `--bind`. `t3-watch-bridge.service` runs under `systemd --user` sandboxing (`UMask=0077`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict`, `ReadWritePaths` scoped to bridge state and `$T3CODE_HOME/userdata`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, `LockPersonality=true`).
 - **Lock-screen redacted & auto-expiring alerts:** Approval notifications set `VISIBILITY_PRIVATE` with a redacted lock-screen summary (`"T3 Code"` / `"Command approval waiting"`) so commands and paths stay hidden until unlocked, and auto-expire after **15 minutes** (or auto-cancel when handled on desktop).
 
 ## Development & Testing

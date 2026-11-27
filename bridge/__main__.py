@@ -104,6 +104,7 @@ def _effective_bind(settings, remote):
 
 def run(args):
     from .approvals import Approvals
+    from .messages import ThreadMessages
     from .permissions import Permissions
     from .relay import prepare, relay_pairing_fields, relay_reachable, relay_settings, set_endpoint
     from .server import Bridge, serve
@@ -241,6 +242,7 @@ def run(args):
         Approvals(t3),
         Permissions(t3, config_fn=usage.config),
         get_shell=lambda: t3.get("/api/orchestration/shell?omitIdleSubagents=1"),
+        messages=ThreadMessages(t3),
     )
     remote = relay_settings(credentials.directory)
     active_remote = remote if remote and remote.get("endpoint") else None

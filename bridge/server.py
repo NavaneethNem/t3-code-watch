@@ -10,9 +10,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 from .credentials import HEX, tls_files
 from .errors import InvalidModelSelection, InvalidPermissionMode, StaleApproval, UnknownThread, UnsupportedDecision
+from .threads import valid_thread_id
 
 LOG = logging.getLogger("t3-watch-bridge")
 STATE_CACHE_SECONDS = 3
@@ -29,6 +31,21 @@ ROUTES = {
     "/v1/threads/permissions": "POST",
     "/v1/threads/model": "POST",
 }
+MESSAGES_PREFIX = "/v1/threads/messages/"
+
+
+def _message_thread_id(path):
+    if path.startswith(MESSAGES_PREFIX):
+        encoded = path[len(MESSAGES_PREFIX):]
+        if len(encoded) <= 600:
+            thread_id = unquote(encoded)
+            if valid_thread_id(thread_id):
+                return thread_id
+    return None
+
+
+def route_method(path):
+    return ROUTES.get(path) or ("GET" if _message_thread_id(path) is not None else None)
 
 
 def error(status, message, code=None):
@@ -39,12 +56,13 @@ def error(status, message, code=None):
 
 
 class Bridge:
-    def __init__(self, credentials, usage, approvals, permissions=None, *, get_shell=None):
+    def __init__(self, credentials, usage, approvals, permissions=None, *, get_shell=None, messages=None):
         self.credentials = credentials
         self.usage = usage
         self.approvals = approvals
         self.permissions = permissions
         self.get_shell = get_shell
+        self.messages = messages
         self.lock = threading.Lock()
         self.refresh_lock = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="t3-watch-state")
@@ -117,7 +135,7 @@ class Bridge:
 
     def handle(self, method, path, bearer, body=None, *, before_write=None):
         """Dispatch a request after transport parsing and before response encoding."""
-        if ROUTES.get(path) != method:
+        if route_method(path) != method:
             return error(HTTPStatus.NOT_FOUND, "Unknown endpoint.")
         if not isinstance(bearer, str) or not HEX.fullmatch(bearer):
             return error(HTTPStatus.UNAUTHORIZED, "Watch pairing required.")
@@ -128,11 +146,17 @@ class Bridge:
             operation = lambda: self.pair(bearer, token)
         else:
             write = method == "POST"
-            if not self.credentials.authorized(bearer, write=write):
-                if write and self.credentials.authorized(bearer, touch=False):
+            chat = not write and path != "/v1/state"
+            standard_pairing = write or chat
+            if not self.credentials.authorized(bearer, write=standard_pairing):
+                if standard_pairing and self.credentials.authorized(bearer, touch=False):
+                    if chat:
+                        return error(HTTPStatus.FORBIDDEN, "Messages require a standard pairing.", "chat_pairing_required")
                     return error(HTTPStatus.FORBIDDEN, "This watch has read-only access.", "watch_read_only")
                 return error(HTTPStatus.UNAUTHORIZED, "Watch pairing required.")
             if not write:
+                if chat:
+                    return self.thread_messages(_message_thread_id(path))
                 return HTTPStatus.OK, self.state()
             operation = {
                 "/v1/approvals/decision": self.decision,
@@ -149,6 +173,17 @@ class Bridge:
         if not self.credentials.pair(bootstrap, token):
             return error(HTTPStatus.UNAUTHORIZED, "Pairing code expired or already used.")
         return HTTPStatus.OK, {"ok": True}
+
+    def thread_messages(self, thread_id):
+        if self.messages is None:
+            return error(HTTPStatus.SERVICE_UNAVAILABLE, "Thread messages are unavailable.")
+        try:
+            return HTTPStatus.OK, self.messages.read(thread_id)
+        except UnknownThread:
+            return error(HTTPStatus.NOT_FOUND, "This thread is no longer available.", "thread_unavailable")
+        except Exception as exc:
+            LOG.warning("T3 thread messages unavailable (%s)", type(exc).__name__)
+            return error(HTTPStatus.SERVICE_UNAVAILABLE, "T3 Code messages are temporarily unavailable.")
 
     def decision(self, body):
         request_id, decision = body.get("id"), body.get("decision")

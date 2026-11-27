@@ -1,14 +1,12 @@
 """List active T3 threads and update thread permission modes, models, and thinking levels."""
 
-import re
 import uuid
 
 from .errors import InvalidModelSelection, InvalidPermissionMode, UnknownThread
 from .t3 import T3Error
-from .threads import is_subagent, parse_timestamp, thread_working
+from .threads import is_subagent, parse_timestamp, thread_working, valid_thread_id
 
 RUNTIME_MODES = ("approval-required", "auto-accept-edits", "full-access")
-THREAD_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,199}\Z")
 _REASONING_IDS = ("reasoningEffort", "effort", "thought_level", "thinking")
 _MAX_THREADS = 12
 
@@ -170,7 +168,7 @@ def _describe_selection(selection, catalog_index):
 
 
 def project_threads(threads, config=None):
-    """Return active non-archived threads ordered by live activity."""
+    """Return active threads followed by recent settled top-level threads."""
     catalog = project_catalog(config) if config else []
     catalog_index = {
         (prov["id"], mod["id"]): (prov, mod)
@@ -180,32 +178,27 @@ def project_threads(threads, config=None):
     live = [
         thread for thread in (threads or ())
         if isinstance(thread, dict)
-        and isinstance(thread.get("id"), str)
-        and THREAD_ID.fullmatch(thread["id"])
-        and ".." not in thread["id"]
+        and valid_thread_id(thread.get("id"))
         and thread.get("deletedAt") is None
         and thread.get("archivedAt") is None
     ]
-    active = [
-        thread for thread in live
-        if thread_working(thread)
-        or (
-            not is_subagent(thread)
-            and thread.get("settledAt") is None
-            and thread.get("settledOverride") != "settled"
-        )
-    ]
-    chosen = active or [thread for thread in live if not is_subagent(thread)]
-    chosen.sort(
-        key=lambda thread: (
-            1 if thread_working(thread) else 0,
-            0 if is_subagent(thread) else 1,
-            _thread_timestamp(thread),
-        ),
-        reverse=True,
-    )
+    active = []
+    recent = []
+    for thread in live:
+        working = thread_working(thread)
+        child = is_subagent(thread)
+        if working or (not child and thread.get("settledAt") is None
+                       and thread.get("settledOverride") != "settled"):
+            active.append(thread)
+        elif not child:
+            recent.append(thread)
+    active.sort(key=lambda thread: (thread_working(thread), not is_subagent(thread), _thread_timestamp(thread)),
+                reverse=True)
+    recent.sort(key=_thread_timestamp, reverse=True)
+    recent_ids = {thread["id"] for thread in recent}
+
     projected = []
-    for thread in chosen[:_MAX_THREADS]:
+    for thread in (active + recent)[:_MAX_THREADS]:
         selection = thread.get("modelSelection") if isinstance(thread.get("modelSelection"), dict) else {}
         provider_id, provider_name, model_id, model_name, opt_id, opt_val, opt_label = _describe_selection(
             selection, catalog_index,
@@ -217,6 +210,8 @@ def project_threads(threads, config=None):
             "runtime_mode": thread.get("runtimeMode") or "",
             "working": thread_working(thread),
         }
+        if thread["id"] in recent_ids:
+            entry["recent"] = True
         if provider_id:
             entry["provider_id"] = provider_id[:40]
         if provider_name:
@@ -274,7 +269,7 @@ class Permissions:
         )
 
     def set_mode(self, thread_id, runtime_mode):
-        if not isinstance(thread_id, str) or not THREAD_ID.fullmatch(thread_id) or ".." in thread_id:
+        if not valid_thread_id(thread_id):
             raise InvalidPermissionMode("Invalid thread ID.")
         if runtime_mode not in RUNTIME_MODES:
             raise InvalidPermissionMode("Unsupported permission mode.")
@@ -293,7 +288,7 @@ class Permissions:
             raise
 
     def set_model(self, thread_id, provider_id, model_id, option_id="", option_value=""):
-        if (not isinstance(thread_id, str) or not THREAD_ID.fullmatch(thread_id) or ".." in thread_id
+        if (not valid_thread_id(thread_id)
                 or not isinstance(provider_id, str) or not provider_id
                 or not isinstance(model_id, str) or not model_id):
             raise InvalidModelSelection("Invalid model selection.")

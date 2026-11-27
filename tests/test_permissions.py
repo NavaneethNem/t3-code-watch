@@ -194,7 +194,7 @@ class PermissionsTest(unittest.TestCase):
             {"id": "../bad", "title": "Traversal", "runtimeMode": "full-access"},
         ]
         projected = project_threads(threads, PermissionsFixture().config)
-        self.assertEqual([item["id"] for item in projected], ["active-2", "active-1"])
+        self.assertEqual([item["id"] for item in projected], ["active-2", "active-1", "settled-thread"])
         self.assertTrue(projected[0]["working"])
         self.assertEqual(projected[0]["runtime_mode"], "approval-required")
         self.assertEqual(projected[0]["model_name"], "GPT-6.2-Sol")
@@ -202,6 +202,27 @@ class PermissionsTest(unittest.TestCase):
         self.assertFalse(projected[1]["working"])
         self.assertEqual(projected[1]["runtime_mode"], "auto-accept-edits")
         self.assertEqual(projected[1]["disabled_providers"], ["claudeAgent"])
+        self.assertNotIn("recent", projected[0])
+        self.assertNotIn("recent", projected[1])
+        self.assertTrue(projected[2]["recent"])
+
+    def test_recent_threads_fill_remaining_slots_by_recency(self):
+        threads = PermissionsFixture().threads + [
+            {
+                "id": f"recent-{index}",
+                "settledAt": f"2026-11-27T00:{index:02}:00Z",
+                "updatedAt": f"2026-11-27T00:{index:02}:00Z",
+            }
+            for index in range(12)
+        ] + [
+            {"id": "idle-child", "lineage": {"parentThreadId": "active-1"}},
+            {"id": "working-child", "lineage": {"parentThreadId": "active-1"}, "status": "running"},
+        ]
+        projected = project_threads(threads)
+        self.assertEqual([item["id"] for item in projected], [
+            "active-2", "working-child", "active-1", *[f"recent-{i}" for i in range(11, 2, -1)],
+        ])
+        self.assertTrue(all(item.get("recent") is True for item in projected[3:]))
 
     def test_project_catalog_and_set_model_validation(self):
         t3 = PermissionsFixture()
@@ -277,7 +298,8 @@ class PermissionsTest(unittest.TestCase):
                 _, k2, p2 = seal_packet(pub, "/v1/state", token)
                 state = unseal_reply(k2, relay.exchange(p2))
                 self.assertEqual(state["status"], 200)
-                self.assertEqual([t["id"] for t in state["data"]["threads"]], ["active-2", "active-1"])
+                self.assertEqual([t["id"] for t in state["data"]["threads"]],
+                                 ["active-2", "active-1", "settled-thread"])
 
                 _, k3, p3 = seal_packet(
                     pub,

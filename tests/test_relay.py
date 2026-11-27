@@ -9,7 +9,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import aiohttp
 from aiohttp import web
@@ -238,6 +238,36 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(accepted["status"], 200)
         self.assertNotIn("expired-0", relay.replays)
         self.assertEqual(approvals.decisions[-1], ("second", "approve"))
+
+    def test_chat_reads_through_the_encrypted_relay(self):
+        messages = Mock()
+        messages.read.return_value = {
+            "messages": [{"id": "msg", "role": "assistant", "text": "Build complete"}],
+            "has_older": False,
+        }
+        bridge = Bridge(self.credentials, FakeUsage(), FakeApprovals(), messages=messages)
+        self.addCleanup(bridge.close)
+        relay = Relay(bridge, self.settings)
+        token = "a" * 64
+        self.assertTrue(self.credentials.pair(self.credentials.issue("Watch"), token))
+        path = "/v1/threads/messages/chat%3Athread"
+
+        _, key, packet = seal_packet(self.public_key, path, "b" * 64)
+        self.assertEqual(unseal_reply(key, relay.exchange(packet))["status"], 401)
+        status_token = "c" * 64
+        self.assertTrue(self.credentials.pair(self.credentials.issue("Status watch", read_only=True), status_token))
+        _, key, packet = seal_packet(self.public_key, path, status_token)
+        reply = unseal_reply(key, relay.exchange(packet))
+        self.assertEqual(reply["status"], 403)
+        self.assertEqual(reply["data"]["code"], "chat_pairing_required")
+        messages.read.assert_not_called()
+
+        ident, key, packet = seal_packet(self.public_key, path, token)
+        self.assertEqual(unseal_reply(key, relay.exchange(packet)), {
+            "id": ident, "status": 200, "data": messages.read.return_value,
+        })
+        messages.read.assert_called_once_with("chat:thread")
+        self.assertEqual(relay.replays, {})
 
     def test_relay_reachable(self):
         active_settings = set_endpoint(self.dir, "https://t3-watch-relay.example.workers.dev")
