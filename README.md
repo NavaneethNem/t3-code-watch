@@ -40,7 +40,7 @@ flowchart LR
 | [`watch/`](watch/) | Standalone Wear OS Java app (`MainActivity`, `StatusTileService`, `StatusComplicationService`, `AlertNotifier`, `AlertSyncJobService`, `RelayTransport`) |
 | [`relay/`](relay/) | Cloudflare Worker + Durable Object (`worker.mjs`, `wrangler.toml`) forwarding opaque encrypted RPC packets |
 | [`scripts/`](scripts/) | Setup automation (`install-host.sh`, `enable-remote.sh`, `install-watch.sh`) |
-| [`tests/`](tests/) | Unit tests covering approvals, relay cryptography, permissions, model switching, and usage filtering |
+| [`tests/`](tests/) | Unit tests covering approvals, credentials, relay cryptography & Java interop, permissions, model switching, and usage filtering |
 | [`watch-preview/`](watch-preview/) | Reference Wear OS screenshots and preview gallery (`gallery.html`) |
 
 ## Prerequisites
@@ -53,7 +53,7 @@ flowchart LR
 
 ### Building the Wear OS APK
 - **Android SDK Platform 35** (`platforms;android-35`) & **Build Tools 36.0.0** (`build-tools;36.0.0`)
-- **JDK 17–25** (Gradle 9.5 does not run on JDK 26+; set `T3_WATCH_JAVA_HOME` if your default `javac` is newer)
+- **JDK 17 or 21** recommended (JDK 17–25 supported; Gradle 9.5 does not run on JDK 26+, so set `T3_WATCH_JAVA_HOME` if your default `javac` is newer)
 - **Wear OS 3+ watch** (`minSdk 30`, e.g., Samsung Galaxy Watch 4/5/6/7/Ultra) with Wireless debugging enabled
 
 ---
@@ -70,7 +70,7 @@ cd t3-code-watch
 ./scripts/install-host.sh
 ```
 
-By default, the local HTTPS bridge listens on `0.0.0.0:38463` using a generated self-signed TLS certificate stored privately under `~/.local/state/t3-watch-bridge/`.
+Before a remote relay is configured, the local HTTPS bridge defaults to binding `0.0.0.0:38463` using a generated self-signed TLS certificate stored privately under `~/.local/state/t3-watch-bridge/`. Once a remote relay is configured, it defaults to `127.0.0.1:38463` (loopback-only) unless `--lan` or `--bind` is passed.
 
 *(Optional)* You can also install the Python package locally in a virtual environment with `pip install -e .`.
 
@@ -84,11 +84,11 @@ wrangler login          # once, if not already signed in
 ```
 
 What this does automatically:
-1. Generates an `RSA-3072` keypair and shared relay access secrets under `~/.local/state/t3-watch-bridge/` (`0700` permissions).
-2. Deploys the Worker with Wrangler (`--secrets-file` bindings for `WATCH_HOST_ACCESS` and derived `WATCH_CLIENT_ACCESS`).
-3. Saves the deployed `https://t3-watch-relay.<subdomain>.workers.dev` URL into `relay.json` and restarts `t3-watch-bridge.service`.
+1. Generates an `RSA-3072` keypair and separate 256-bit relay access tokens under `~/.local/state/t3-watch-bridge/` (`0700` permissions).
+2. Deploys the Worker with Wrangler (`--secrets-file` bindings for `WATCH_HOST_ACCESS` and `WATCH_CLIENT_ACCESS`).
+3. Saves the deployed `https://t3-watch-relay.<subdomain>.workers.dev` URL into `relay.json`, switches an implicit `0.0.0.0` bridge listener to `127.0.0.1` (relay-only), and restarts `t3-watch-bridge.service`.
 
-*(Prefer LAN / Tailscale only?)* Skip `enable-remote.sh` and pass `--endpoint https://YOUR_HOST_IP:38463` during watch installation or `t3-watchctl init`.
+*(Need direct LAN / Tailscale access alongside the relay?)* Run `t3-watchctl init --lan` (or pass `--bind IP`), restart `t3-watch-bridge.service`, and pair with `t3-watchctl pair --lan`. *(Prefer LAN / Tailscale only?)* Skip `enable-remote.sh` and pass `--endpoint https://YOUR_HOST_IP:38463` during watch installation or `t3-watchctl init`.
 
 ### 3. Pair & install onto your Wear OS watch
 
@@ -103,7 +103,7 @@ What this does automatically:
 3. Build an enrolled APK (embeds a single-use 15-minute pairing code into assets inside a temporary build dir) and install it:
 
    ```sh
-   # If your default system JDK is 26+, point Gradle at JDK 17-25:
+   # If your default system JDK is 26+, point Gradle at JDK 17 or 21:
    export T3_WATCH_JAVA_HOME=/path/to/jdk-21
 
    ./scripts/install-watch.sh WATCH_IP:CONNECTION_PORT
@@ -120,7 +120,7 @@ What this does automatically:
 
 **Moving an existing LAN pairing to the relay:** Enable the relay, rerun `./scripts/install-watch.sh WATCH_IP:CONNECTION_PORT` without the optional LAN address, and open the app within 15 minutes. Tap **Switch to relay** to connect. The app keeps the current pairing until the relay accepts the new one. Tap **Keep current pairing** to dismiss that offer.
 
-**Manual pairing URI:** Run `t3-watchctl pair` (or `t3-watchctl pair --lan`) to print a `t3watch://pair?...` URI and paste it manually on the watch pairing screen.
+**Manual pairing URI:** Run `t3-watchctl pair` (or `t3-watchctl pair --lan`) to print a `t3watch://pair?...` URI and paste it manually on the watch pairing screen. Add `--read-only` to pair a least-privilege watch that can inspect quotas, approvals, and threads without approving commands or modifying threads.
 
 ---
 
@@ -129,7 +129,7 @@ What this does automatically:
 ### Watch alerts (approvals & 90% usage)
 Alerts are generated **100% locally on the watch** (zero Firebase or external push provider setup) whenever a state refresh runs—via **Main App** polling (every `12s` while open), **Tile** refreshes (`1m` freshness), **watch-face complication** refreshes (`UPDATE_PERIOD_SECONDS = 300`), or the persisted `15m` **`JobScheduler`** background sync (`BootReceiver` re-arms across reboots):
 
-- **Command approvals (`approvals` channel):** Alerts once when a new `pending` command appears, shows thread + exact command + `cwd`, auto-cancels if handled on desktop, and taps directly into **Review command** with two-step confirmation intact.
+- **Command approvals (`approvals` channel):** Alerts once when a new `pending` command appears, shows thread + exact command + `cwd` when unlocked while redacting details on the lock screen (`VISIBILITY_PRIVATE`), auto-expires after **15 minutes**, auto-cancels if handled on desktop, and taps directly into **Review command** with two-step confirmation intact.
 - **90% usage limits (`usage_limits` channel):** Establishes a quiet baseline on initial sync, then alerts **once per reset cycle** whenever any fresh provider quota window crosses `>= 90%` (re-arming after usage drops below `85%` or the reset window advances).
 - Toggle **Approvals · On/Off** and **90% limits · On/Off** or review permission status in **Settings → Alerts**. *(Note: during prolonged watch screen-off deep Doze, Wear OS can defer background Tile and JobScheduler wakeups until the next maintenance window.)*
 
@@ -154,31 +154,41 @@ When Antigravity (`agy`) is installed and signed in with personal OAuth in its d
 
 | Command | Description |
 | --- | --- |
-| `t3-watchctl init [--bind IP] [--port PORT] [--endpoint URL]` | Initialize local TLS certificate and network settings |
-| `t3-watchctl serve` | Run the pinned HTTPS bridge (and relay client if configured) |
-| `t3-watchctl pair [--label NAME] [--lan] [--endpoint URL]` | Issue a single-use, 15-minute `t3watch://pair?...` URI |
-| `t3-watchctl devices` | List paired watches and enrollment timestamps |
-| `t3-watchctl revoke LABEL` | Revoke all device credentials and pending enrollments for a watch label |
-| `t3-watchctl relay {prepare FILE\|set-url URL}` | Prepare Worker secrets or set the deployed Cloudflare relay origin |
-| `t3-watchctl doctor` | Verify T3 Code connectivity, live quota snapshots, and relay status |
+| `t3-watchctl init [--bind IP] [--port PORT] [--endpoint URL] [--lan] [--renew]` | Initialize or update local TLS and network settings. Defaults bind to `127.0.0.1` when remote relay is configured (or `0.0.0.0` without a relay) unless `--lan` (`0.0.0.0`) or `--bind IP` is passed (`--lan` cannot be combined with `--bind 127.0.0.1`). `--renew` re-signs a fresh 730-day LAN TLS certificate while keeping the existing private key and SPKI `public_key_pin`. |
+| `t3-watchctl serve` | Run the pinned HTTPS bridge (and outbound relay client when configured) |
+| `t3-watchctl pair [--label NAME] [--lan] [--endpoint URL] [--read-only]` | Issue a single-use, 15-minute `t3watch://pair?...` URI (default label `Galaxy Watch 6`). Uses the configured remote relay unless `--lan` or `--endpoint` is passed; `--read-only` pairs a least-privilege quota/status watch (`ro`) that cannot approve commands or edit threads. |
+| `t3-watchctl devices` | List paired watches with device IDs (`32`-char hex), labels, access level (`rw`/`ro`), and `CREATED`, `LAST_SEEN`, and `EXPIRES` UTC timestamps |
+| `t3-watchctl revoke ID_OR_LABEL` | Revoke paired device credentials (and any pending enrollments for a label) by 32-character hex device ID or watch label |
+| `t3-watchctl relay {prepare FILE\|set-url URL}` | Prepare Worker secrets (`WATCH_HOST_ACCESS`, `WATCH_CLIENT_ACCESS`) in `FILE` or save the deployed Cloudflare relay origin (defaulting an implicit `0.0.0.0` bind to `127.0.0.1`) |
+| `t3-watchctl doctor` | Check T3 Code connection (threads & providers), active limits / live quota snapshots, LAN TLS certificate days remaining (warning under 30 days or when expired), bind/endpoint status, and remote relay reachability when configured |
 
 ## Security & Privacy Model
 
-- **Credential isolation:** Watch tokens are generated on-device (`256-bit` random), encrypted on the watch with **Android Keystore**, and stored on the host solely as `SHA-256` digests in `~/.local/state/t3-watch-bridge/devices.sqlite` (`0600`). The host's scoped T3 token (`orchestration:read`, `orchestration:operate`) never leaves the host.
-- **Zero-knowledge relay:** [`relay/worker.mjs`](relay/worker.mjs) authenticates RPC callers using `SHA-256("t3-watch-relay:v1:access\0" || pubkey_der)` and forwards encrypted frames to `/host`. Inner payloads are encrypted on-device with ephemeral `AES-256-GCM` keys wrapped with the host's `RSA-OAEP-3072` public key (`±120s` clock skew guard + UUID replay cache). Separate domain-separation AADs (`t3-watch-relay:v1:request` and `t3-watch-relay:v1:response`) bind each direction.
-- **Least-privilege surface:** Only allowlisted routes (`/v1/pair`, `/v1/state`, `/v1/approvals/decision`, `/v1/threads/permissions`, `/v1/threads/model`) are reachable; local HTTPS accepts only loopback and RFC 1918 / CGNAT IPv4 ranges; no general command execution endpoint exists.
+- **Credential isolation, 1-year expiry & `--read-only` scope:** Watch tokens are generated on-device (`256-bit` random), encrypted on the watch with **Android Keystore**, and stored on the host solely as `SHA-256` digests in `~/.local/state/t3-watch-bridge/devices.sqlite` (`0600`). Paired credentials expire after **1 year (`365` days)** by default (tracked in `t3-watchctl devices` and revocable early via `t3-watchctl revoke ID_OR_LABEL`). Optional `--read-only` (`ro`) pairings allow `GET /v1/state` quota/status reads while blocking all mutating `POST` requests with `403` (`watch_read_only`). The host's scoped T3 token (`orchestration:read`, `orchestration:operate`) never leaves the host.
+- **Zero-knowledge relay & `POST` replay protection:** [`relay/worker.mjs`](relay/worker.mjs) enforces separate constant-time bearer tokens (`crypto.subtle.timingSafeEqual`) for host and watch callers—`WATCH_HOST_ACCESS` on the bridge's `GET /host` WebSocket and `WATCH_CLIENT_ACCESS` (delivered during pairing as `relay_access`) on watch `POST /v1/rpc` requests, returning `404` otherwise—and forwards opaque encrypted packets. Inner payloads use ephemeral `AES-256-GCM` keys wrapped in the host's `RSA-OAEP-3072` public key with separate domain-separation AADs (`t3-watch-relay:v1:request` / `t3-watch-relay:v1:response`), a `±120s` clock-skew guard, and per-UUID `POST` replay protection (`409` `relay_replay`) across the `240s` acceptance window.
+- **SPKI `public_key_pin` LAN pinning & key-preserving renewal:** Direct LAN/Tailscale connections pin the `SHA-256` SubjectPublicKeyInfo hash (`public_key_pin`) of the bridge's ECDSA P-256 keypair (legacy `fingerprint` pairings auto-upgrade after a verified sync). Running `t3-watchctl init --renew` re-signs a new 730-day certificate using the existing `bridge.key` so existing watch pins remain valid without re-pairing.
+- **Least-privilege surface & systemd sandboxing:** Only allowlisted routes (`/v1/pair`, `/v1/state`, `/v1/approvals/decision`, `/v1/threads/permissions`, `/v1/threads/model`) are exposed; no general command execution endpoint exists. Local HTTPS accepts only loopback and RFC 1918 / CGNAT IPv4 ranges and defaults to binding `127.0.0.1` once remote relay is configured (unless `--lan` or `--bind` is passed). `t3-watch-bridge.service` runs under `systemd --user` sandboxing (`UMask=0077`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict`, `ReadWritePaths` scoped to bridge state and `$T3CODE_HOME/userdata`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, `LockPersonality=true`).
+- **Lock-screen redacted & auto-expiring alerts:** Approval notifications set `VISIBILITY_PRIVATE` with a redacted lock-screen summary (`"T3 Code"` / `"Command approval waiting"`) so commands and paths stay hidden until unlocked, and auto-expire after **15 minutes** (or auto-cancel when handled on desktop).
 
 ## Development & Testing
 
-Run the Python bridge & relay test suite:
+Run the Python bridge, credentials, and Java/Python relay interop test suite:
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-Build the standalone release APK (unsigned enrollment):
+Run the Cloudflare Worker + Durable Object Miniflare tests (install dependencies once with `npm ci --prefix relay` if needed):
 
 ```sh
+npm test --prefix relay
+```
+
+Build and sign the standalone release APK (unsigned enrollment; requires Android SDK Platform 35, Build Tools 36.0.0, and **JDK 17 or 21** — Gradle 9.5 does not run on JDK 26+):
+
+```sh
+./watch/build.sh
+# Or when your default system JDK is 26+:
 T3_WATCH_JAVA_HOME=/path/to/jdk-21 ./watch/build.sh
 ```
 

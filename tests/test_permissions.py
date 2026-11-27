@@ -1,12 +1,11 @@
-import json
-import ssl
+import base64
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 
-from bridge.approvals import StaleApproval, UnsupportedDecision
-from bridge.credentials import Credentials, tls_files
+from cryptography.hazmat.primitives import serialization
+
+from bridge.credentials import Credentials
 from bridge.permissions import (
     InvalidModelSelection,
     InvalidPermissionMode,
@@ -16,7 +15,7 @@ from bridge.permissions import (
     project_threads,
 )
 from bridge.relay import Relay, prepare, relay_pairing_fields, relay_settings
-from bridge.server import Bridge, Server
+from bridge.server import Bridge
 from bridge.t3 import T3Error
 from tests.test_bridge import FakeApprovals, FakeUsage
 from tests.test_relay import seal_packet, unseal_reply
@@ -252,15 +251,10 @@ class PermissionsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             credentials = Credentials(directory)
-            cert, key = tls_files(directory, create=True)
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            tls.load_cert_chain(cert, key)
             prepare(directory, directory / "bindings.json")
             settings = relay_settings(directory)
             settings["endpoint"] = "https://t3-watch-relay.example.workers.dev"
             fields = relay_pairing_fields(directory, settings)
-            import base64
-            from cryptography.hazmat.primitives import serialization
             pub = serialization.load_der_public_key(
                 base64.urlsafe_b64decode(fields["relay_key"] + "=" * (-len(fields["relay_key"]) % 4)),
             )
@@ -271,89 +265,79 @@ class PermissionsTest(unittest.TestCase):
                 credentials,
                 FakeUsage(),
                 FakeApprovals(),
-                StaleApproval,
-                UnsupportedDecision,
-                perms,
-                UnknownThread,
-                InvalidPermissionMode,
-                InvalidModelSelection,
+                permissions=perms,
             )
-            with Server(("127.0.0.1", 0), tls, bridge) as server:
-                serving = threading.Thread(target=server.serve_forever, daemon=True)
-                serving.start()
-                try:
-                    relay = Relay(directory, settings, server.server_address)
-                    bootstrap = credentials.issue("Watch")
-                    token = "d" * 64
-                    _, k1, p1 = seal_packet(pub, "/v1/pair", bootstrap, {"token": token})
-                    self.assertEqual(unseal_reply(k1, relay.exchange(p1))["status"], 200)
+            try:
+                relay = Relay(bridge, settings)
+                bootstrap = credentials.issue("Watch")
+                token = "d" * 64
+                _, k1, p1 = seal_packet(pub, "/v1/pair", bootstrap, {"token": token})
+                self.assertEqual(unseal_reply(k1, relay.exchange(p1))["status"], 200)
 
-                    _, k2, p2 = seal_packet(pub, "/v1/state", token)
-                    state = unseal_reply(k2, relay.exchange(p2))
-                    self.assertEqual(state["status"], 200)
-                    self.assertEqual([t["id"] for t in state["data"]["threads"]], ["active-2", "active-1"])
+                _, k2, p2 = seal_packet(pub, "/v1/state", token)
+                state = unseal_reply(k2, relay.exchange(p2))
+                self.assertEqual(state["status"], 200)
+                self.assertEqual([t["id"] for t in state["data"]["threads"]], ["active-2", "active-1"])
 
-                    _, k3, p3 = seal_packet(
-                        pub,
-                        "/v1/threads/permissions",
-                        token,
-                        {"id": "active-2", "mode": "auto-accept-edits"},
-                    )
-                    updated = unseal_reply(k3, relay.exchange(p3))
-                    self.assertEqual(updated["status"], 200)
-                    self.assertEqual(updated["data"], {"ok": True})
-                    self.assertEqual(t3.threads[2]["runtimeMode"], "auto-accept-edits")
+                _, k3, p3 = seal_packet(
+                    pub,
+                    "/v1/threads/permissions",
+                    token,
+                    {"id": "active-2", "mode": "auto-accept-edits"},
+                )
+                updated = unseal_reply(k3, relay.exchange(p3))
+                self.assertEqual(updated["status"], 200)
+                self.assertEqual(updated["data"], {"ok": True})
+                self.assertEqual(t3.threads[2]["runtimeMode"], "auto-accept-edits")
 
-                    _, k4, p4 = seal_packet(
-                        pub,
-                        "/v1/threads/permissions",
-                        token,
-                        {"id": "active-2", "mode": "bad-mode"},
-                    )
-                    bad = unseal_reply(k4, relay.exchange(p4))
-                    self.assertEqual(bad["status"], 400)
+                _, k4, p4 = seal_packet(
+                    pub,
+                    "/v1/threads/permissions",
+                    token,
+                    {"id": "active-2", "mode": "bad-mode"},
+                )
+                bad = unseal_reply(k4, relay.exchange(p4))
+                self.assertEqual(bad["status"], 400)
 
-                    _, k5, p5 = seal_packet(
-                        pub,
-                        "/v1/threads/permissions",
-                        token,
-                        {"id": "unknown-id", "mode": "approval-required"},
-                    )
-                    missing = unseal_reply(k5, relay.exchange(p5))
-                    self.assertEqual(missing["status"], 409)
+                _, k5, p5 = seal_packet(
+                    pub,
+                    "/v1/threads/permissions",
+                    token,
+                    {"id": "unknown-id", "mode": "approval-required"},
+                )
+                missing = unseal_reply(k5, relay.exchange(p5))
+                self.assertEqual(missing["status"], 409)
 
-                    _, k6, p6 = seal_packet(
-                        pub,
-                        "/v1/threads/model",
-                        token,
-                        {
-                            "id": "active-2",
-                            "provider_id": "antigravity",
-                            "model": "gemini-4-hydrogen",
-                            "option_id": "thought_level",
-                            "option_value": "xhigh",
-                        },
-                    )
-                    switched = unseal_reply(k6, relay.exchange(p6))
-                    self.assertEqual(switched["status"], 200)
-                    self.assertEqual(switched["data"], {"ok": True})
-                    self.assertEqual(t3.threads[2]["modelSelection"], {
-                        "instanceId": "antigravity",
+                _, k6, p6 = seal_packet(
+                    pub,
+                    "/v1/threads/model",
+                    token,
+                    {
+                        "id": "active-2",
+                        "provider_id": "antigravity",
                         "model": "gemini-4-hydrogen",
-                        "options": [{"id": "thought_level", "value": "xhigh"}],
-                    })
+                        "option_id": "thought_level",
+                        "option_value": "xhigh",
+                    },
+                )
+                switched = unseal_reply(k6, relay.exchange(p6))
+                self.assertEqual(switched["status"], 200)
+                self.assertEqual(switched["data"], {"ok": True})
+                self.assertEqual(t3.threads[2]["modelSelection"], {
+                    "instanceId": "antigravity",
+                    "model": "gemini-4-hydrogen",
+                    "options": [{"id": "thought_level", "value": "xhigh"}],
+                })
 
-                    _, k7, p7 = seal_packet(
-                        pub,
-                        "/v1/threads/model",
-                        token,
-                        {"id": "active-2", "provider_id": "codex", "model": "nonexistent"},
-                    )
-                    self.assertEqual(unseal_reply(k7, relay.exchange(p7))["status"], 400)
-                finally:
-                    server.shutdown()
-                    serving.join()
-                    bridge.close()
+                _, k7, p7 = seal_packet(
+                    pub,
+                    "/v1/threads/model",
+                    token,
+                    {"id": "active-2", "provider_id": "codex", "model": "nonexistent"},
+                )
+                self.assertEqual(unseal_reply(k7, relay.exchange(p7))["status"], 400)
+            finally:
+                bridge.close()
 
 
 if __name__ == "__main__":

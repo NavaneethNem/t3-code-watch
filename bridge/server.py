@@ -1,5 +1,5 @@
-import json
 import ipaddress
+import json
 import logging
 import os
 import socket
@@ -12,112 +12,229 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .credentials import HEX, tls_files
+from .errors import InvalidModelSelection, InvalidPermissionMode, StaleApproval, UnknownThread, UnsupportedDecision
 
 LOG = logging.getLogger("t3-watch-bridge")
 STATE_CACHE_SECONDS = 3
 MAX_REQUEST = 2048
 MAX_CONNECTIONS = 12
+CONNECTION_DEADLINE = 12
 CLIENT_NETWORKS = tuple(ipaddress.ip_network(network) for network in (
     "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
 ))
+ROUTES = {
+    "/v1/state": "GET",
+    "/v1/pair": "POST",
+    "/v1/approvals/decision": "POST",
+    "/v1/threads/permissions": "POST",
+    "/v1/threads/model": "POST",
+}
 
 
-def timestamp():
-    return datetime.now(UTC).isoformat(timespec="seconds")
+def error(status, message, code=None):
+    data = {"error": message}
+    if code is not None:
+        data["code"] = code
+    return status, data
 
 
 class Bridge:
-    def __init__(self, credentials, usage, approvals, stale_approval, unsupported_decision=ValueError,
-                 permissions=None, unknown_thread=LookupError, invalid_mode=ValueError,
-                 invalid_model=ValueError):
+    def __init__(self, credentials, usage, approvals, permissions=None, *, get_shell=None):
         self.credentials = credentials
         self.usage = usage
         self.approvals = approvals
-        self.stale_approval = stale_approval
-        self.unsupported_decision = unsupported_decision
         self.permissions = permissions
-        self.unknown_thread = unknown_thread
-        self.invalid_mode = invalid_mode
-        self.invalid_model = invalid_model
+        self.get_shell = get_shell
         self.lock = threading.Lock()
+        self.refresh_lock = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="t3-watch-state")
         self.cached = None
         self.cached_at = 0.0
+        self.revision = 0
 
     def state(self):
-        with self.lock:
-            if self.cached is not None and time.monotonic() - self.cached_at < STATE_CACHE_SECONDS:
-                return self.cached
-            futures = [
-                ("usage", self.executor.submit(self.usage.snapshot)),
-                ("approvals", self.executor.submit(self.approvals.list_pending)),
-            ]
-            if self.permissions is not None:
-                futures.append(("threads", self.executor.submit(self.permissions.list_threads)))
-            state = {"usage": [], "approvals": []}
-            errors = {
-                "usage": "T3 Code usage is temporarily unavailable.",
-                "approvals": "T3 Code approvals are temporarily unavailable.",
-                "threads": "T3 Code threads are temporarily unavailable.",
-            }
-            for name, future in futures:
-                try:
-                    state[name] = future.result()
-                except Exception as exc:
-                    LOG.warning("%s unavailable (%s)", name, type(exc).__name__)
-                    state[name + "_error"] = errors[name]
-            if self.permissions is not None and hasattr(self.permissions, "list_catalog"):
-                try:
-                    state["catalog"] = self.permissions.list_catalog()
-                except Exception as exc:
-                    LOG.warning("catalog unavailable (%s)", type(exc).__name__)
-            if "usage_error" not in state and hasattr(self.usage, "active_usage"):
-                try:
-                    active = self.usage.active_usage(state["usage"])
-                    if active is not None:
-                        state["active_usage"] = active
-                except Exception as exc:
-                    LOG.warning("active_usage unavailable (%s)", type(exc).__name__)
-            state["updated_at"] = timestamp()
-            self.cached = state
-            self.cached_at = time.monotonic()
+        with self.refresh_lock:
+            with self.lock:
+                if self.cached is not None and time.monotonic() - self.cached_at < STATE_CACHE_SECONDS:
+                    return self.cached
+                revision = self.revision
+            state = self.read_state()
+            with self.lock:
+                if self.revision == revision:
+                    self.cached = state
+                    self.cached_at = time.monotonic()
             return state
 
-    def decide(self, request_id, decision):
+    def read_state(self):
+        state = {"usage": [], "approvals": []}
+        usage = self.executor.submit(self.usage.snapshot)
+        shell = None
+        shell_issue = False
+        if self.get_shell is not None:
+            try:
+                shell = self.get_shell()
+            except Exception as exc:
+                LOG.warning("T3 thread snapshot unavailable (%s)", type(exc).__name__)
+                shell_issue = True
+
+        def read(name, func, **kwargs):
+            try:
+                state[name] = func(**kwargs)
+            except Exception as exc:
+                LOG.warning("%s unavailable (%s)", name, type(exc).__name__)
+                state[name + "_error"] = f"T3 Code {name} is temporarily unavailable."
+
+        if shell_issue:
+            state["approvals_error"] = "T3 Code approvals are temporarily unavailable."
+            if self.permissions is not None:
+                state["threads_error"] = "T3 Code threads are temporarily unavailable."
+        else:
+            shared = {} if shell is None else {"shell": shell}
+            pending = self.executor.submit(self.approvals.list_pending, **shared)
+            threads = (self.executor.submit(self.permissions.list_threads, **shared)
+                       if self.permissions is not None else None)
+            read("approvals", pending.result)
+            if threads is not None:
+                read("threads", threads.result)
+        read("usage", usage.result)
+        if self.permissions is not None and hasattr(self.permissions, "list_catalog"):
+            read("catalog", self.permissions.list_catalog)
+        if not shell_issue and "usage_error" not in state and hasattr(self.usage, "active_usage"):
+            try:
+                shared = {} if shell is None else {"shell": shell}
+                active = self.usage.active_usage(state["usage"], **shared)
+                if active is not None:
+                    state["active_usage"] = active
+            except Exception as exc:
+                LOG.warning("active_usage unavailable (%s)", type(exc).__name__)
+        state["updated_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+        return state
+
+    def invalidate(self):
+        with self.lock:
+            self.revision += 1
+            self.cached = None
+
+    def handle(self, method, path, bearer, body=None, *, before_write=None):
+        """Dispatch a request after transport parsing and before response encoding."""
+        if ROUTES.get(path) != method:
+            return error(HTTPStatus.NOT_FOUND, "Unknown endpoint.")
+        if not isinstance(bearer, str) or not HEX.fullmatch(bearer):
+            return error(HTTPStatus.UNAUTHORIZED, "Watch pairing required.")
+        if path == "/v1/pair":
+            token = (body or {}).get("token")
+            if not isinstance(token, str) or not self.credentials.can_pair(bearer, token):
+                return error(HTTPStatus.UNAUTHORIZED, "Pairing code expired or already used.")
+            operation = lambda: self.pair(bearer, token)
+        else:
+            write = method == "POST"
+            if not self.credentials.authorized(bearer, write=write):
+                if write and self.credentials.authorized(bearer, touch=False):
+                    return error(HTTPStatus.FORBIDDEN, "This watch has read-only access.", "watch_read_only")
+                return error(HTTPStatus.UNAUTHORIZED, "Watch pairing required.")
+            if not write:
+                return HTTPStatus.OK, self.state()
+            operation = {
+                "/v1/approvals/decision": self.decision,
+                "/v1/threads/permissions": self.set_permissions,
+                "/v1/threads/model": self.set_model,
+            }[path]
+        if before_write is not None:
+            rejection = before_write()
+            if rejection is not None:
+                return rejection
+        return operation() if path == "/v1/pair" else operation(body or {})
+
+    def pair(self, bootstrap, token):
+        if not self.credentials.pair(bootstrap, token):
+            return error(HTTPStatus.UNAUTHORIZED, "Pairing code expired or already used.")
+        return HTTPStatus.OK, {"ok": True}
+
+    def decision(self, body):
+        request_id, decision = body.get("id"), body.get("decision")
+        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 512 or decision not in ("approve", "deny"):
+            return error(HTTPStatus.BAD_REQUEST, "Invalid approval decision.")
         try:
             self.approvals.decide(request_id, decision)
+        except StaleApproval:
+            return error(HTTPStatus.CONFLICT, "This request is no longer pending.", "approval_stale")
+        except UnsupportedDecision:
+            return error(HTTPStatus.CONFLICT, "This decision is unavailable for the current request.", "approval_unsupported")
+        except Exception as exc:
+            LOG.warning("T3 decision unavailable (%s)", type(exc).__name__)
+            return error(HTTPStatus.SERVICE_UNAVAILABLE, "T3 Code could not confirm this decision. Refresh the request.")
         finally:
-            with self.lock:
-                self.cached = None
+            self.invalidate()
+        LOG.info("T3 Code acknowledged an explicit %s from a paired watch", decision)
+        return HTTPStatus.OK, {"ok": True}
 
-    def set_permissions(self, thread_id, mode):
+    def set_permissions(self, body):
+        thread_id, mode = body.get("id"), body.get("mode")
+        if (not isinstance(thread_id, str) or not 1 <= len(thread_id) <= 200
+                or mode not in ("approval-required", "auto-accept-edits", "full-access")):
+            return error(HTTPStatus.BAD_REQUEST, "Invalid permission update.")
         if self.permissions is None:
-            raise self.unsupported_decision("Thread permissions are unavailable.")
+            return error(HTTPStatus.SERVICE_UNAVAILABLE, "Thread permissions are unavailable.")
         try:
             self.permissions.set_mode(thread_id, mode)
+        except InvalidPermissionMode:
+            return error(HTTPStatus.BAD_REQUEST, "Invalid permission update.")
+        except UnknownThread:
+            return error(HTTPStatus.CONFLICT, "This thread is no longer available.")
+        except Exception as exc:
+            LOG.warning("T3 permission update unavailable (%s)", type(exc).__name__)
+            return error(HTTPStatus.SERVICE_UNAVAILABLE, "T3 Code could not update permissions. Refresh the thread list.")
         finally:
-            with self.lock:
-                self.cached = None
+            self.invalidate()
+        LOG.info("T3 Code updated thread permissions from a paired watch")
+        return HTTPStatus.OK, {"ok": True}
 
-    def set_model(self, thread_id, provider_id, model_id, option_id="", option_value=""):
-        if self.permissions is None or not hasattr(self.permissions, "set_model"):
-            raise self.unsupported_decision("Thread model switching is unavailable.")
+    def set_model(self, body):
+        thread_id = body.get("id")
+        provider_id = body.get("provider_id")
+        model_id = body.get("model")
+        option_id = body.get("option_id") or ""
+        option_value = body.get("option_value") or ""
+        if (not isinstance(thread_id, str) or not 1 <= len(thread_id) <= 200
+                or not isinstance(provider_id, str) or not 1 <= len(provider_id) <= 64
+                or not isinstance(model_id, str) or not 1 <= len(model_id) <= 128
+                or not isinstance(option_id, str) or len(option_id) > 64
+                or not isinstance(option_value, str) or len(option_value) > 64):
+            return error(HTTPStatus.BAD_REQUEST, "Invalid model update.")
+        if self.permissions is None:
+            return error(HTTPStatus.SERVICE_UNAVAILABLE, "Thread model switching is unavailable.")
         try:
             self.permissions.set_model(thread_id, provider_id, model_id, option_id, option_value)
+        except InvalidModelSelection:
+            return error(HTTPStatus.BAD_REQUEST, "Invalid model selection.")
+        except UnknownThread:
+            return error(HTTPStatus.CONFLICT, "This thread is no longer available.")
+        except Exception as exc:
+            LOG.warning("T3 model switch unavailable (%s)", type(exc).__name__)
+            return error(HTTPStatus.SERVICE_UNAVAILABLE, "T3 Code could not switch models. Refresh the thread list.")
         finally:
-            with self.lock:
-                self.cached = None
+            self.invalidate()
+        LOG.info("T3 Code switched thread model from a paired watch")
+        return HTTPStatus.OK, {"ok": True}
 
     def close(self):
         self.executor.shutdown(wait=True, cancel_futures=True)
 
 
+def interrupt_connection(connection):
+    try:
+        connection.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, tls, bridge):
+    def __init__(self, address, tls, bridge, *, connection_deadline=CONNECTION_DEADLINE):
         self.tls = tls
         self.bridge = bridge
+        self.connection_deadline = connection_deadline
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         super().__init__(address, Handler)
 
@@ -137,15 +254,23 @@ class Server(ThreadingHTTPServer):
 
     def process_request_thread(self, request, address):
         connection = request
+        deadline = None
         try:
-            request.settimeout(8)
-            connection = self.tls.wrap_socket(request, server_side=True)
+            request.settimeout(min(8, self.connection_deadline))
+            connection = self.tls.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
+            # Shutting down the socket also interrupts buffered HTTP header reads.
+            deadline = threading.Timer(self.connection_deadline, interrupt_connection, args=(connection,))
+            deadline.daemon = True
+            deadline.start()
+            connection.do_handshake()
             self.finish_request(connection, address)
         except (TimeoutError, ConnectionError, ssl.SSLError):
             pass
         except Exception as exc:
             LOG.error("HTTPS request failed (%s)", type(exc).__name__)
         finally:
+            if deadline is not None:
+                deadline.cancel()
             self.shutdown_request(connection)
             self.slots.release()
 
@@ -171,135 +296,30 @@ class Handler(BaseHTTPRequestHandler):
         headers = self.headers.get_all("Authorization", [])
         if len(headers) != 1 or not headers[0].startswith("Bearer "):
             return ""
-        bearer = headers[0][7:]
-        return bearer if HEX.fullmatch(bearer) else ""
+        return headers[0][7:]
 
     def body(self):
         lengths = self.headers.get_all("Content-Length", [])
-        try:
-            size = int(lengths[0]) if len(lengths) == 1 else 0
-            if not 0 < size <= MAX_REQUEST or self.headers.get("Transfer-Encoding") is not None:
-                raise ValueError()
-            if self.headers.get_content_type() != "application/json":
-                raise ValueError()
-            body = json.loads(self.rfile.read(size).decode("utf-8"))
-            if not isinstance(body, dict):
-                raise ValueError()
-            return body
-        except (ValueError, RecursionError):
-            self.respond(HTTPStatus.BAD_REQUEST, {"error": "Invalid request."})
-            return None
+        size = int(lengths[0]) if len(lengths) == 1 else 0
+        if not 0 < size <= MAX_REQUEST or self.headers.get("Transfer-Encoding") is not None:
+            raise ValueError()
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError()
+        body = json.loads(self.rfile.read(size).decode("utf-8"))
+        if not isinstance(body, dict):
+            raise ValueError()
+        return body
 
     def do_GET(self):
-        bridge = self.server.bridge
-        if not bridge.credentials.authorized(self.bearer()):
-            self.respond(HTTPStatus.UNAUTHORIZED, {"error": "Watch pairing required."})
-        elif self.path == "/v1/state":
-            self.respond(HTTPStatus.OK, bridge.state())
-        else:
-            self.respond(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint."})
+        self.respond(*self.server.bridge.handle("GET", self.path, self.bearer()))
 
     def do_POST(self):
-        bridge = self.server.bridge
-        bearer = self.bearer()
-        if self.path == "/v1/pair":
-            self.pair(bridge, bearer)
-            return
-        if not bridge.credentials.authorized(bearer):
-            self.respond(HTTPStatus.UNAUTHORIZED, {"error": "Watch pairing required."})
-        elif self.path == "/v1/approvals/decision":
-            self.decision(bridge)
-        elif self.path == "/v1/threads/permissions":
-            self.set_permissions(bridge)
-        elif self.path == "/v1/threads/model":
-            self.set_model(bridge)
-        else:
-            self.respond(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint."})
-
-    def pair(self, bridge, bearer):
-        if not bearer:
-            self.respond(HTTPStatus.UNAUTHORIZED, {"error": "Pairing code required."})
-            return
-        body = self.body()
-        if body is None:
-            return
-        token = body.get("token")
-        if isinstance(token, str) and bridge.credentials.pair(bearer, token):
-            self.respond(HTTPStatus.OK, {"ok": True})
-        else:
-            self.respond(HTTPStatus.UNAUTHORIZED, {"error": "Pairing code expired or already used."})
-
-    def decision(self, bridge):
-        body = self.body()
-        if body is None:
-            return
-        request_id, decision = body.get("id"), body.get("decision")
-        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 512 or decision not in ("approve", "deny"):
-            self.respond(HTTPStatus.BAD_REQUEST, {"error": "Invalid approval decision."})
-            return
         try:
-            bridge.decide(request_id, decision)
-        except bridge.stale_approval:
-            self.respond(HTTPStatus.CONFLICT, {"error": "This request is no longer pending."})
-        except bridge.unsupported_decision:
-            self.respond(HTTPStatus.CONFLICT, {"error": "This decision is unavailable for the current request."})
-        except Exception as exc:
-            LOG.warning("T3 decision unavailable (%s)", type(exc).__name__)
-            self.respond(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "T3 Code could not confirm this decision. Refresh the request."})
-        else:
-            LOG.info("T3 Code acknowledged an explicit %s from a paired watch", decision)
-            self.respond(HTTPStatus.OK, {"ok": True})
-
-    def set_permissions(self, bridge):
-        body = self.body()
-        if body is None:
+            body = self.body()
+        except (ValueError, RecursionError):
+            self.respond(*error(HTTPStatus.BAD_REQUEST, "Invalid request."))
             return
-        thread_id, mode = body.get("id"), body.get("mode")
-        if (not isinstance(thread_id, str) or not 1 <= len(thread_id) <= 200
-                or mode not in ("approval-required", "auto-accept-edits", "full-access")):
-            self.respond(HTTPStatus.BAD_REQUEST, {"error": "Invalid permission update."})
-            return
-        try:
-            bridge.set_permissions(thread_id, mode)
-        except bridge.invalid_mode:
-            self.respond(HTTPStatus.BAD_REQUEST, {"error": "Invalid permission update."})
-        except (bridge.unknown_thread, bridge.unsupported_decision):
-            self.respond(HTTPStatus.CONFLICT, {"error": "This thread is no longer available."})
-        except Exception as exc:
-            LOG.warning("T3 permission update unavailable (%s)", type(exc).__name__)
-            self.respond(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "T3 Code could not update permissions. Refresh the thread list."})
-        else:
-            LOG.info("T3 Code updated thread permissions from a paired watch")
-            self.respond(HTTPStatus.OK, {"ok": True})
-
-    def set_model(self, bridge):
-        body = self.body()
-        if body is None:
-            return
-        thread_id = body.get("id")
-        provider_id = body.get("provider_id")
-        model_id = body.get("model")
-        option_id = body.get("option_id") or ""
-        option_value = body.get("option_value") or ""
-        if (not isinstance(thread_id, str) or not 1 <= len(thread_id) <= 200
-                or not isinstance(provider_id, str) or not 1 <= len(provider_id) <= 64
-                or not isinstance(model_id, str) or not 1 <= len(model_id) <= 128
-                or not isinstance(option_id, str) or len(option_id) > 64
-                or not isinstance(option_value, str) or len(option_value) > 64):
-            self.respond(HTTPStatus.BAD_REQUEST, {"error": "Invalid model update."})
-            return
-        try:
-            bridge.set_model(thread_id, provider_id, model_id, option_id, option_value)
-        except bridge.invalid_model:
-            self.respond(HTTPStatus.BAD_REQUEST, {"error": "Invalid model selection."})
-        except (bridge.unknown_thread, bridge.unsupported_decision):
-            self.respond(HTTPStatus.CONFLICT, {"error": "This thread is no longer available."})
-        except Exception as exc:
-            LOG.warning("T3 model switch unavailable (%s)", type(exc).__name__)
-            self.respond(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "T3 Code could not switch models. Refresh the thread list."})
-        else:
-            LOG.info("T3 Code switched thread model from a paired watch")
-            self.respond(HTTPStatus.OK, {"ok": True})
+        self.respond(*self.server.bridge.handle("POST", self.path, self.bearer(), body))
 
 
 def serve(address, bridge, remote=None):
@@ -311,7 +331,7 @@ def serve(address, bridge, remote=None):
         if remote is not None:
             from .relay import Relay
 
-            Relay(bridge.credentials.directory, remote, server.server_address).start()
+            Relay(bridge, remote).start()
         LOG.info("Listening at %s:%d (HTTPS)", *server.server_address)
         notification = os.environ.get("NOTIFY_SOCKET")
         if notification:

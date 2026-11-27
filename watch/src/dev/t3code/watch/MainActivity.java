@@ -78,7 +78,6 @@ public final class MainActivity extends Activity {
     private JSONObject state;
     private Request selected;
     private String pendingOpenApprovalId;
-    private Request pendingOpenRequest;
     private boolean pendingOpenLimits;
     private ThreadItem selectedThread;
     private ProviderItem selectedProvider;
@@ -184,7 +183,6 @@ public final class MainActivity extends Activity {
             return;
         }
         pendingOpenApprovalId = null;
-        pendingOpenRequest = null;
         pendingOpenLimits = false;
         switch (screen) {
             case REPLACE_PAIRING:
@@ -380,7 +378,7 @@ public final class MainActivity extends Activity {
                 } else {
                     candidate.state();
                 }
-                Enrollment paired = requested.complete();
+                Enrollment paired = candidate.verifiedEnrollment().complete();
                 BridgeClient connected = new BridgeClient(paired);
                 store.save(paired, assetDigest);
                 WatchSummary.clear(this);
@@ -444,7 +442,6 @@ public final class MainActivity extends Activity {
         state = null;
         selected = null;
         pendingOpenApprovalId = null;
-        pendingOpenRequest = null;
         pendingOpenLimits = false;
         selectedThread = null;
         selectedProvider = null;
@@ -474,14 +471,15 @@ public final class MainActivity extends Activity {
         worker.execute(() -> {
             try {
                 JSONObject snapshot = active.state();
-                onUi(() -> finishRefresh(active, snapshot, ""));
+                BridgeClient upgraded = active.migrateLanPin(store);
+                onUi(() -> finishRefresh(active, upgraded, snapshot, ""));
             } catch (Exception error) {
-                onUi(() -> finishRefresh(active, null, messageFor(error, false)));
+                onUi(() -> finishRefresh(active, active, null, messageFor(error, false)));
             }
         });
     }
 
-    private void finishRefresh(BridgeClient active, JSONObject snapshot, String error) {
+    private void finishRefresh(BridgeClient active, BridgeClient upgraded, JSONObject snapshot, String error) {
         boolean manual = manualRefresh;
         manualRefresh = false;
         if (client != active) {
@@ -489,6 +487,10 @@ public final class MainActivity extends Activity {
             return;
         }
         refreshing = false;
+        if (upgraded != null && upgraded != active) {
+            client = upgraded;
+            enrollment = upgraded.enrollment;
+        }
         boolean wasConnected = fresh();
         boolean requestsChanged = !comparable(state, "approvals").equals(comparable(snapshot, "approvals"))
                 || !comparable(state, "approvals_error").equals(comparable(snapshot, "approvals_error"));
@@ -508,7 +510,6 @@ public final class MainActivity extends Activity {
         if (!busy && snapshot != null && pendingOpenApprovalId != null && requestsAvailable()) {
             Request target = findApproval(pendingOpenApprovalId);
             pendingOpenApprovalId = null;
-            pendingOpenRequest = null;
             if (target != null) {
                 notice = "";
                 selected = target;
@@ -570,9 +571,20 @@ public final class MainActivity extends Activity {
                 active.decide(request.id, approve);
                 onUi(() -> finishDecision(request, approve ? "Command approved once." : "Command denied.", true));
             } catch (BridgeClient.HttpError error) {
-                String message = error.status == 409 ? "That request is no longer waiting."
-                        : "Couldn’t send the decision. Refresh to check the request.";
-                onUi(() -> finishDecision(request, message, error.status == 409));
+                boolean remove = error.status == 409 && ("approval_stale".equals(error.code)
+                        || "approval_unsupported".equals(error.code) || error.code.isEmpty());
+                String message = commonHttpMessage(error, false);
+                if (message == null) {
+                    if (remove) {
+                        message = "approval_unsupported".equals(error.code)
+                                ? "That decision is unavailable for this request."
+                                : "That request is no longer waiting.";
+                    } else {
+                        message = "Couldn’t send the decision. Refresh to check the request.";
+                    }
+                }
+                String finalMessage = message;
+                onUi(() -> finishDecision(request, finalMessage, remove));
             } catch (Exception error) {
                 onUi(() -> finishDecision(request,
                         "Decision status is unknown. Refresh to check the request.", false));
@@ -698,9 +710,13 @@ public final class MainActivity extends Activity {
                 active.setPermissions(thread.id, targetMode);
                 onUi(() -> finishPermissions(thread, targetMode, "Permissions set to " + modeLabel(targetMode) + ".", true));
             } catch (BridgeClient.HttpError error) {
-                String message = error.status == 409 ? "That thread is no longer active."
-                        : "Couldn’t update permissions. Refresh to check the thread.";
-                onUi(() -> finishPermissions(thread, targetMode, message, false));
+                String message = commonHttpMessage(error, false);
+                if (message == null) {
+                    message = error.status == 409 ? "That thread is no longer active."
+                            : "Couldn’t update permissions. Refresh to check the thread.";
+                }
+                String finalMessage = message;
+                onUi(() -> finishPermissions(thread, targetMode, finalMessage, false));
             } catch (Exception error) {
                 onUi(() -> finishPermissions(thread, targetMode,
                         "Permission status is unknown. Refresh to check the thread.", false));
@@ -759,10 +775,14 @@ public final class MainActivity extends Activity {
                 onUi(() -> finishModel(thread, provider, model, optionValue, optionLabel,
                         "Model set to " + desc + ".", true));
             } catch (BridgeClient.HttpError error) {
-                String message = error.status == 409 ? "That thread is no longer active."
-                        : error.status == 400 ? "That model or thinking level is unavailable."
-                        : "Couldn’t switch models. Refresh to check the thread.";
-                onUi(() -> finishModel(thread, provider, model, optionValue, optionLabel, message, false));
+                String message = commonHttpMessage(error, false);
+                if (message == null) {
+                    message = error.status == 409 ? "That thread is no longer active."
+                            : error.status == 400 ? "That model or thinking level is unavailable."
+                            : "Couldn’t switch models. Refresh to check the thread.";
+                }
+                String finalMessage = message;
+                onUi(() -> finishModel(thread, provider, model, optionValue, optionLabel, finalMessage, false));
             } catch (Exception error) {
                 onUi(() -> finishModel(thread, provider, model, optionValue, optionLabel,
                         "Model update status is unknown. Refresh to check the thread.", false));
@@ -821,7 +841,6 @@ public final class MainActivity extends Activity {
             if (id != null && !id.isEmpty()) {
                 pendingOpenLimits = false;
                 pendingOpenApprovalId = id;
-                pendingOpenRequest = parseRequestExtra(intent.getStringExtra(AlertNotifier.EXTRA_APPROVAL_JSON));
                 if (warm && client != null && !busy && screen != Screen.REPLACE_PAIRING) {
                     applyPendingLaunch();
                     if (started && !refreshing) {
@@ -831,7 +850,6 @@ public final class MainActivity extends Activity {
             }
         } else if (AlertNotifier.ACTION_OPEN_LIMITS.equals(action)) {
             pendingOpenApprovalId = null;
-            pendingOpenRequest = null;
             pendingOpenLimits = true;
             if (warm && client != null && !busy && screen != Screen.REPLACE_PAIRING) {
                 applyPendingLaunch();
@@ -844,10 +862,7 @@ public final class MainActivity extends Activity {
 
     private void applyPendingLaunch() {
         if (pendingOpenApprovalId != null) {
-            Request cached = findApproval(pendingOpenApprovalId);
-            if (cached == null) {
-                cached = pendingOpenRequest;
-            }
+            Request cached = requestsAvailable() ? findApproval(pendingOpenApprovalId) : null;
             if (cached != null) {
                 notice = "";
                 selected = cached;
@@ -856,6 +871,7 @@ public final class MainActivity extends Activity {
                 return;
             }
             notice = "";
+            selected = null;
             navigate(Screen.REQUESTS);
             return;
         }
@@ -884,17 +900,6 @@ public final class MainActivity extends Activity {
             }
         }
         return null;
-    }
-
-    private static Request parseRequestExtra(String raw) {
-        if (raw == null || raw.isEmpty()) {
-            return null;
-        }
-        try {
-            return Request.from(new JSONObject(raw));
-        } catch (Exception ignored) {
-            return null;
-        }
     }
 
     private void syncActiveReviewId() {
@@ -1751,15 +1756,32 @@ public final class MainActivity extends Activity {
         return result.toString();
     }
 
+    private static String commonHttpMessage(BridgeClient.HttpError error, boolean pairing) {
+        if ("relay_clock_skew".equals(error.code)) {
+            return "Watch time differs from host. Check the watch clock.";
+        }
+        if ("watch_read_only".equals(error.code)) {
+            return "This watch is paired as read-only.";
+        }
+        if ("relay_replay".equals(error.code) || "relay_busy".equals(error.code)
+                || "relay_request_rejected".equals(error.code)) {
+            return "Relay is busy. Refresh and try again.";
+        }
+        if (error.status == 401 || error.status == 403) {
+            return pairing ? "This code has expired or already been used. Get a fresh code."
+                    : "Pairing expired. Forget it in Settings and reconnect.";
+        }
+        return null;
+    }
+
     private static String messageFor(Exception error, boolean pairing) {
         if (error instanceof SSLException) {
             return "Secure connection failed. Check the certificate pin and watch time.";
         }
         if (error instanceof BridgeClient.HttpError) {
-            int status = ((BridgeClient.HttpError) error).status;
-            if (status == 401 || status == 403) {
-                return pairing ? "This code has expired or already been used. Get a fresh code."
-                        : "Pairing expired. Forget it in Settings and reconnect.";
+            String message = commonHttpMessage((BridgeClient.HttpError) error, pairing);
+            if (message != null) {
+                return message;
             }
         }
         return "Can’t reach the bridge. Check the computer and watch network.";

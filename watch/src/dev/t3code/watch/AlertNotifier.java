@@ -30,7 +30,6 @@ final class AlertNotifier {
     static final String ACTION_REVIEW_APPROVAL = "dev.t3code.watch.action.REVIEW_APPROVAL";
     static final String ACTION_OPEN_LIMITS = "dev.t3code.watch.action.OPEN_LIMITS";
     static final String EXTRA_APPROVAL_ID = "approval_id";
-    static final String EXTRA_APPROVAL_JSON = "approval_json";
 
     private static final String CHANNEL_APPROVALS = "approvals";
     private static final String CHANNEL_USAGE = "usage_limits";
@@ -40,6 +39,7 @@ final class AlertNotifier {
     private static final int ID_USAGE = 2;
     private static final double USAGE_TRIGGER_PERCENT = 90.0;
     private static final double USAGE_RESET_HYSTERESIS = 85.0;
+    private static final long APPROVAL_TIMEOUT_MS = 15 * 60_000L;
     private static final long RESET_JUMP_MS = 5 * 60_000L;
     private static final long PAST_GRACE_MS = 60_000L;
 
@@ -304,7 +304,6 @@ final class AlertNotifier {
                 .setAction(ACTION_REVIEW_APPROVAL)
                 .setData(Uri.parse("t3watch://approval/" + Uri.encode(id)))
                 .putExtra(EXTRA_APPROVAL_ID, id)
-                .putExtra(EXTRA_APPROVAL_JSON, item.toString())
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_CLEAR_TOP
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -314,6 +313,16 @@ final class AlertNotifier {
                 intent,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
+        long when = whenMs > 0 ? whenMs : System.currentTimeMillis();
+        Notification publicVersion = new Notification.Builder(app, CHANNEL_APPROVALS)
+                .setSmallIcon(R.drawable.watch_complication_icon)
+                .setContentTitle("T3 Code")
+                .setContentText("Command approval waiting")
+                .setColor(0xff8cdfff)
+                .setShowWhen(true)
+                .setWhen(when)
+                .build();
+
         Notification.Builder builder = new Notification.Builder(app, CHANNEL_APPROVALS)
                 .setSmallIcon(R.drawable.watch_complication_icon)
                 .setContentTitle(title)
@@ -322,9 +331,12 @@ final class AlertNotifier {
                 .setContentIntent(tap)
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
+                .setTimeoutAfter(APPROVAL_TIMEOUT_MS)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion)
                 .setColor(0xff8cdfff)
                 .setShowWhen(true)
-                .setWhen(whenMs > 0 ? whenMs : System.currentTimeMillis());
+                .setWhen(when);
         return builder.build();
     }
 

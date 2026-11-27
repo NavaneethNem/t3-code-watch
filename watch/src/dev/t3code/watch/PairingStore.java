@@ -20,6 +20,7 @@ final class PairingStore {
     private static final String KEY_ALIAS = "dev.t3code.watch.pairing";
     private static final String CIPHER = "AES/GCM/NoPadding";
     private static final int IV_BYTES = 12;
+    private static final Object STORE_LOCK = new Object();
     private final SharedPreferences preferences;
 
     static final class Offer {
@@ -45,9 +46,11 @@ final class PairingStore {
     }
 
     Offer loadReplacement() throws Exception {
-        Enrollment replacement = load("replacement");
-        String digest = preferences.getString("replacement_digest", null);
-        return replacement == null || digest == null ? null : new Offer(replacement, digest);
+        synchronized (STORE_LOCK) {
+            Enrollment replacement = load("replacement");
+            String digest = preferences.getString("replacement_digest", null);
+            return replacement == null || digest == null ? null : new Offer(replacement, digest);
+        }
     }
 
     private Enrollment load(String entry) throws Exception {
@@ -66,26 +69,47 @@ final class PairingStore {
     }
 
     void save(Enrollment enrollment, String assetDigest) throws Exception {
-        SharedPreferences.Editor change = clearReplacement()
-                .putString("enrollment", encrypt(enrollment));
-        markImported(change, assetDigest);
-        if (!change.commit()) {
-            throw new IOException("Unable to save pairing data");
+        synchronized (STORE_LOCK) {
+            SharedPreferences.Editor change = clearReplacement()
+                    .putString("enrollment", encrypt(enrollment));
+            markImported(change, assetDigest);
+            if (!change.commit()) {
+                throw new IOException("Unable to save pairing data");
+            }
+        }
+    }
+
+    boolean replaceLanFingerprint(Enrollment expected, Enrollment upgraded) throws Exception {
+        synchronized (STORE_LOCK) {
+            Enrollment saved = load();
+            if (saved == null || saved.bootstrap != null || !saved.endpoint.equals(expected.endpoint)
+                    || !saved.token.equals(expected.token)) {
+                return false;
+            }
+            if (upgraded.publicKeyPin.equals(saved.publicKeyPin)) {
+                return true;
+            }
+            return expected.fingerprint != null && expected.fingerprint.equals(saved.fingerprint)
+                    && preferences.edit().putString("enrollment", encrypt(upgraded)).commit();
         }
     }
 
     void stageReplacement(Enrollment enrollment, String digest) throws Exception {
-        if (!preferences.edit().putString("replacement", encrypt(enrollment))
-                .putString("replacement_digest", digest).commit()) {
-            throw new IOException("Unable to save pending relay pairing");
+        synchronized (STORE_LOCK) {
+            if (!preferences.edit().putString("replacement", encrypt(enrollment))
+                    .putString("replacement_digest", digest).commit()) {
+                throw new IOException("Unable to save pending relay pairing");
+            }
         }
     }
 
     void dismissReplacement(String digest) throws IOException {
-        SharedPreferences.Editor change = clearReplacement();
-        markImported(change, digest);
-        if (!change.commit()) {
-            throw new IOException("Unable to dismiss relay pairing");
+        synchronized (STORE_LOCK) {
+            SharedPreferences.Editor change = clearReplacement();
+            markImported(change, digest);
+            if (!change.commit()) {
+                throw new IOException("Unable to dismiss relay pairing");
+            }
         }
     }
 
@@ -124,8 +148,10 @@ final class PairingStore {
     }
 
     void forget() throws IOException {
-        if (!clearReplacement().remove("enrollment").commit()) {
-            throw new IOException("Unable to clear pairing data");
+        synchronized (STORE_LOCK) {
+            if (!clearReplacement().remove("enrollment").commit()) {
+                throw new IOException("Unable to clear pairing data");
+            }
         }
     }
 

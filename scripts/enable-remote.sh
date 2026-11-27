@@ -23,7 +23,7 @@ trap cleanup EXIT
 "$watchctl" relay prepare "$scratch/bindings.json"
 CI=1 "$wrangler" deploy --config "$repo/relay/wrangler.toml" --secrets-file "$scratch/bindings.json" \
   --no-autoconfig | tee "$scratch/deploy.out"
-url="$(grep -Eo 'https://t3-watch-relay\.[A-Za-z0-9.-]+\.workers\.dev' "$scratch/deploy.out" | sort -u)"
+url="$(grep -Eo 'https://t3-watch-relay\.[A-Za-z0-9.-]+\.workers\.dev' "$scratch/deploy.out" | sort -u || true)"
 if [[ ! "$url" =~ ^https://t3-watch-relay\.[A-Za-z0-9.-]+\.workers\.dev$ ]]; then
   printf 'Wrangler did not report a single public workers.dev address.\n' >&2
   exit 1

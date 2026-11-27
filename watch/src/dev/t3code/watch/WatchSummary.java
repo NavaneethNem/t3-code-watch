@@ -184,9 +184,12 @@ final class WatchSummary {
             Enrollment enrollment = null;
             JSONObject snapshot = null;
             try {
-                enrollment = new PairingStore(app).load();
+                PairingStore store = new PairingStore(app);
+                enrollment = store.load();
                 if (enrollment != null && enrollment.bootstrap == null) {
-                    snapshot = new BridgeClient(enrollment).state();
+                    BridgeClient client = new BridgeClient(enrollment);
+                    snapshot = client.state();
+                    client.migrateLanPin(store);
                 }
             } catch (Exception ignored) {
                 // The previous check keeps its timestamp on transport or credential failure.

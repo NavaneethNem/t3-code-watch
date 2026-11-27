@@ -12,11 +12,17 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .threads import (
+    ACTIVE_STATUSES as _ACTIVE_STATUSES,
+    is_subagent as _is_subagent,
+    parse_timestamp as _parse_ts,
+    parse_utc as _date,
+    thread_working,
+)
 
 _DEFAULT_MAX_AGE = timedelta(minutes=6)
 _CACHE_MAX_BYTES = 4 * 1024 * 1024
 _AGY_REFRESH_SECONDS = 120
-_ACTIVE_STATUSES = frozenset(("running", "starting", "preparing", "queued", "waiting"))
 _CLI_ENV = (
     "HOME", "USER", "PATH", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
     "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "SSL_CERT_FILE",
@@ -81,8 +87,8 @@ def _probe_agy(binary, profile):
             return subprocess.run([str(binary), *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                   capture_output=True, text=True, timeout=timeout, check=True).stdout
 
-        version = re.fullmatch(r"1\.(\d+)\.(\d+)", run("--version", timeout=3).strip())
-        if version is None or int(version[1]) < 5:
+        version = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", run("--version", timeout=3).strip())
+        if version is None or tuple(int(part) for part in version.groups()) < (1, 5, 0):
             return None
         output = json.loads(run("-p", "/usage", "--output-format", "json", timeout=15))
     return _agy_limits(output, datetime.now(timezone.utc))
@@ -148,16 +154,6 @@ class _AgyUsage:
 
 def _text(value):
     return value.strip()[:160] if isinstance(value, str) and value.strip() else None
-
-
-def _date(value):
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
 
 
 def _percent(value):
@@ -289,18 +285,6 @@ def quota_pressure(windows, provider_id, model):
     return max(row["used_percent"] for row in rows)
 
 
-def _parse_ts(value):
-    parsed = _date(value)
-    return parsed.timestamp() if parsed is not None else -1.0
-
-
-def _is_subagent(thread):
-    lineage = thread.get("lineage")
-    return isinstance(lineage, dict) and bool(
-        lineage.get("parentThreadId") or lineage.get("kind") == "subagent"
-    )
-
-
 def _select_active_thread(threads):
     """Choose the currently working thread, or else the most recently run thread."""
     candidates = []
@@ -316,13 +300,7 @@ def _select_active_thread(threads):
         model = _text(selection.get("model"))
         if not provider_id or not model:
             continue
-        working = (
-            thread.get("activeRunId") is not None
-            or thread.get("pendingRuntimeRequest") is not None
-            or bool(thread.get("pendingBackgroundTasks"))
-            or thread.get("activityRunStatus") is not None
-            or thread.get("status") in _ACTIVE_STATUSES
-        )
+        working = thread_working(thread)
         run_ts = max(
             _parse_ts(thread.get("activityRunStartedAt")),
             _parse_ts(thread.get("latestRunCompletedAt")),
@@ -453,8 +431,11 @@ class Usage:
     def provider_disabled_for_project(self, project_id, provider_id):
         """Check for a project explicitly opting out of the destination provider."""
         config = self._live_config() or {}
-        override = config.get("settings", {}).get("projectSettingsOverrides", {}).get(project_id, {})
-        return override.get("providerInstances", {}).get(provider_id, {}).get("enabled") is False
+        overrides = (config.get("settings") or {}).get("projectSettingsOverrides") or {}
+        override = overrides.get(project_id) or {}
+        instances = override.get("providerInstances") or {}
+        entry = instances.get(provider_id) or {}
+        return isinstance(entry, dict) and entry.get("enabled") is False
 
     def _disk_providers(self):
         for path in sorted(self._cache_dir.glob("*.json")):
@@ -494,14 +475,15 @@ class Usage:
             rows.extend(reported)
         return rows or [{"provider": "T3 Code", "label": "Limits unavailable", "status": "unavailable"}]
 
-    def active_usage(self, rows):
+    def active_usage(self, rows, *, shell=None):
         """Resolve quota windows for the working or most recently used model."""
-        if self._get is None:
-            return None
-        try:
-            shell = self._get("/api/orchestration/shell?omitIdleSubagents=1")
-        except (OSError, RuntimeError, ValueError):
-            return None
+        if shell is None:
+            if self._get is None:
+                return None
+            try:
+                shell = self._get("/api/orchestration/shell?omitIdleSubagents=1")
+            except (OSError, RuntimeError, ValueError):
+                return None
         if not isinstance(shell, dict):
             return None
         return active_usage_summary(rows, shell.get("threads", []))

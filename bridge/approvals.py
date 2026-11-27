@@ -7,15 +7,8 @@ import uuid
 from dataclasses import dataclass
 from urllib.parse import quote
 
+from .errors import StaleApproval, UnsupportedDecision
 from .t3 import T3Error
-
-
-class StaleApproval(RuntimeError):
-    """The reviewed approval is no longer pending in that form."""
-
-
-class UnsupportedDecision(ValueError):
-    """The provider does not offer this decision for the request."""
 
 
 @dataclass(frozen=True)
@@ -102,8 +95,9 @@ class Approvals:
         self._client = client
         self._decisions = threading.Lock()
 
-    def _pending(self):
-        shell = self._client.get("/api/orchestration/shell?omitIdleSubagents=1")
+    def _pending(self, *, shell=None):
+        if shell is None:
+            shell = self._client.get("/api/orchestration/shell?omitIdleSubagents=1")
         threads = list(shell["threads"]) + list(shell["archivedThreads"])
         approvals = []
         visited = set()
@@ -122,8 +116,8 @@ class Approvals:
             approvals.extend(_project_approvals(snapshot["projection"]))
         return sorted(approvals, key=lambda approval: approval.public["requested_at"])
 
-    def list_pending(self):
-        return [approval.public for approval in self._pending()]
+    def list_pending(self, *, shell=None):
+        return [approval.public for approval in self._pending(shell=shell)]
 
     def decide(self, approval_id, decision):
         if decision not in ("approve", "deny"):

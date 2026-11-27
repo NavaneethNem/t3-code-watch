@@ -127,6 +127,16 @@ class ApprovalsTest(unittest.TestCase):
         self.approvals.decide(approval["id"], "approve")
         self.assertEqual(self.t3.dispatched[-1]["decision"], "accept")
 
+    def test_list_pending_uses_supplied_shell_without_refetching_shell(self):
+        def get_without_shell(path):
+            if path.startswith("/api/orchestration/shell"):
+                raise AssertionError("shell should not be re-fetched")
+            return self.t3.snapshot
+
+        self.t3.get = get_without_shell
+        approval, = self.approvals.list_pending(shell=self.t3.shell)
+        self.assertEqual(approval["command"], "date -u")
+
 
 if __name__ == "__main__":
     unittest.main()

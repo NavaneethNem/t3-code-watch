@@ -7,11 +7,12 @@ import hashlib
 import http.client
 import json
 import logging
+import random
 import re
 import secrets
-import ssl
 import threading
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,8 +22,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .credentials import HEX, tls_files
+from .credentials import HEX
 from .host import write_private
+from .server import MAX_REQUEST as MAX_BODY, ROUTES, error
 
 LOG = logging.getLogger("t3-watch-bridge")
 REQUEST_CONTEXT = b"t3-watch-relay:v1:request"
@@ -31,13 +33,8 @@ ACCESS_CONTEXT = b"t3-watch-relay:v1:access\0"
 MAX_REQUEST = 4096
 MAX_RESPONSE = 1_048_000
 CLOCK_WINDOW = 120
-ROUTES = {
-    "/v1/pair": "POST",
-    "/v1/state": "GET",
-    "/v1/approvals/decision": "POST",
-    "/v1/threads/permissions": "POST",
-    "/v1/threads/model": "POST",
-}
+MAX_REPLAYS = 4096
+STABLE_CONNECTION_SECONDS = 60
 FRAME_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
 
@@ -61,8 +58,14 @@ def relay_settings(directory):
     path = directory / "relay.json"
     if path.exists():
         settings = json.loads(path.read_text(encoding="utf-8"))
-        if not HEX.fullmatch(settings["host_access"]):
+        host_access = settings.get("host_access")
+        if not isinstance(host_access, str) or not HEX.fullmatch(host_access):
             raise ValueError("Incorrect relay access key.")
+        for key in ("client_access", "pending_client_access"):
+            if key in settings:
+                value = settings[key]
+                if not isinstance(value, str) or not HEX.fullmatch(value):
+                    raise ValueError("Incorrect relay client access key.")
         if settings.get("endpoint"):
             settings["endpoint"] = normalize_endpoint(settings["endpoint"])
         return settings
@@ -89,40 +92,98 @@ def prepare(directory, bindings):
     settings = relay_settings(directory)
     if settings is None:
         settings = {"host_access": secrets.token_hex(32)}
+    access = settings.get("client_access") or settings.get("pending_client_access")
+    if access is None:
+        access = settings["pending_client_access"] = secrets.token_hex(32)
         write_private(directory / "relay.json", settings)
     write_private(Path(bindings), {
         "WATCH_HOST_ACCESS": settings["host_access"],
-        "WATCH_CLIENT_ACCESS": client_access(public_der(load_key(directory))),
+        "WATCH_CLIENT_ACCESS": access,
     })
+
+
+def set_endpoint(directory, url):
+    """Save the normalized relay endpoint and promote any staged client secret."""
+    settings = relay_settings(directory)
+    if settings is None:
+        raise ValueError("Prepare relay credentials before setting the URL.")
+    settings["endpoint"] = normalize_endpoint(url)
+    pending = settings.pop("pending_client_access", None)
+    if pending and not settings.get("client_access"):
+        settings["client_access"] = pending
+    write_private(directory / "relay.json", settings)
+    return settings
 
 
 def relay_pairing_fields(directory, settings):
     der = public_der(load_key(directory))
-    return {"endpoint": settings["endpoint"], "relay_key": base64.urlsafe_b64encode(der).decode("ascii").rstrip("=")}
+    fields = {"endpoint": settings["endpoint"], "relay_key": base64.urlsafe_b64encode(der).decode("ascii").rstrip("=")}
+    if settings.get("client_access"):
+        fields["relay_access"] = settings["client_access"]
+    return fields
+
+
+def relay_reachable(directory, settings):
+    """Check the public relay and host by sending a deliberately unpaired read."""
+    key = load_key(directory).public_key()
+    access = settings.get("client_access") or client_access(key.public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo,
+    ))
+    ident = str(uuid.uuid4())
+    raw = json.dumps({"id": ident, "ts": int(time.time()), "path": "/v1/state",
+                      "token": secrets.token_hex(32)}).encode()
+    material = secrets.token_bytes(32)
+    aes = AESGCM(material)
+    nonce = secrets.token_bytes(12)
+    packet = b"\x01" + key.encrypt(material, OAEP) + nonce + aes.encrypt(nonce, raw, REQUEST_CONTEXT)
+    host = urlsplit(settings["endpoint"]).hostname
+    conn = http.client.HTTPSConnection(host, timeout=5)
+    try:
+        conn.request("POST", "/v1/rpc", packet, {
+            "Authorization": "Bearer " + access,
+            "Content-Type": "application/octet-stream",
+            "User-Agent": "T3-Code-Watch/1.2.0",
+        })
+        response = conn.getresponse()
+        if response.status != 200:
+            return False
+        reply = response.read(4096)
+        if len(reply) < 29 or reply[0] != 1:
+            return False
+        result = json.loads(aes.decrypt(reply[1:13], reply[13:], RESPONSE_CONTEXT))
+        return isinstance(result, dict) and result.get("id") == ident and result.get("status") == 401
+    except (OSError, ValueError, InvalidTag, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
 
 
 class Relay:
-    def __init__(self, directory, settings, address):
-        self.key = load_key(directory)
+    def __init__(self, bridge, settings):
+        self.bridge = bridge
+        self.key = load_key(bridge.credentials.directory)
         self.endpoint = settings["endpoint"]
         self.host_access = settings["host_access"]
-        self.address = ("127.0.0.1" if address[0] == "0.0.0.0" else address[0], address[1])
-        cert, _ = tls_files(directory)
-        self.local_tls = ssl.create_default_context(cafile=str(cert))
-        self.local_tls.check_hostname = False
         self.replays = {}
         self.guard = threading.Lock()
 
     def start(self):
         threading.Thread(target=lambda: asyncio.run(self.run()), name="t3-watch-relay", daemon=True).start()
 
-    def mark(self, ident, now):
+    def mark(self, ident):
+        now = time.monotonic()
         with self.guard:
-            self.replays = {key: cutoff for key, cutoff in self.replays.items() if cutoff > now}
-            if ident in self.replays or len(self.replays) >= 4096:
-                return False
+            while self.replays:
+                oldest = next(iter(self.replays))
+                if self.replays[oldest] > now:
+                    break
+                del self.replays[oldest]
+            if ident in self.replays:
+                return error(409, "Relay request already received.", "relay_replay")
+            if len(self.replays) >= MAX_REPLAYS:
+                return error(503, "Relay is busy. Refresh and try again.", "relay_busy")
             self.replays[ident] = now + CLOCK_WINDOW * 2
-            return True
+        return None
 
     def exchange(self, packet):
         if not 414 <= len(packet) <= MAX_REQUEST or packet[0] != 1:
@@ -143,27 +204,26 @@ class Relay:
                     or not HEX.fullmatch(token) or (body is not None and not isinstance(body, dict))):
                 return None
             now = int(time.time())
-            if abs(now - issued) > CLOCK_WINDOW or not self.mark(ident, now):
-                return self.seal(aes, ident, 409, {"error": "Request expired or already received."})
+            if abs(now - issued) > CLOCK_WINDOW:
+                return self.seal(aes, ident, 422, {
+                    "error": "The watch time differs from the host. Check the watch clock.",
+                    "code": "relay_clock_skew",
+                    "server_time": now,
+                })
+            if body is not None and len(json.dumps(body, separators=(",", ":")).encode()) > MAX_BODY:
+                return self.seal(aes, ident, 400, {"error": "Invalid request."})
         except (ValueError, TypeError, UnicodeError, InvalidTag, RecursionError):
             return None
 
-        connection = http.client.HTTPSConnection(*self.address, timeout=11, context=self.local_tls)
+        method = ROUTES[path]
         try:
-            raw = None if body is None else json.dumps(body, separators=(",", ":"))
-            connection.request(ROUTES[path], path, raw, {
-                "Authorization": "Bearer " + token, "Content-Type": "application/json",
-            })
-            response = connection.getresponse()
-            status = response.status
-            payload = response.read(MAX_RESPONSE)
-            data = json.loads(payload)
-            if not isinstance(data, dict):
-                raise ValueError("Invalid local response.")
-        except (OSError, ValueError, http.client.HTTPException):
-            status, data = 502, {"error": "The watch bridge could not reach T3 Code."}
-        finally:
-            connection.close()
+            status, data = self.bridge.handle(
+                method, path, token, body,
+                before_write=(lambda: self.mark(ident)) if method == "POST" else None,
+            )
+        except Exception as exc:
+            LOG.warning("Relay dispatch failed (%s)", type(exc).__name__)
+            status, data = error(503, "The watch bridge could not process this request.", "relay_dispatch_unavailable")
         return self.seal(aes, ident, status, data)
 
     @staticmethod
@@ -199,13 +259,14 @@ class Relay:
         async with aiohttp.ClientSession(timeout=timeout, trace_configs=[trace]) as session:
             while True:
                 pending = set()
+                connected_at = None
                 try:
                     async with session.ws_connect(
                         self.endpoint + "/host", headers={"Authorization": "Bearer " + self.host_access},
                         heartbeat=25, max_msg_size=6000, compress=0,
                     ) as socket:
                         LOG.info("Remote watch relay connected")
-                        delay = 1
+                        connected_at = time.monotonic()
                         async for message in socket:
                             if message.type == aiohttp.WSMsgType.TEXT and len(pending) < 12:
                                 task = asyncio.create_task(self.respond(socket, message.data))
@@ -216,5 +277,7 @@ class Relay:
                 finally:
                     if pending:
                         await asyncio.gather(*pending, return_exceptions=True)
-                await asyncio.sleep(delay)
+                if connected_at is not None and time.monotonic() - connected_at >= STABLE_CONNECTION_SECONDS:
+                    delay = 1
+                await asyncio.sleep(delay + random.uniform(0, 0.2 * delay))
                 delay = min(delay * 2, 30)

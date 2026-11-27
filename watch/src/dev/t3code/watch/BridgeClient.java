@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
@@ -16,27 +17,31 @@ import javax.net.ssl.SSLPeerUnverifiedException;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 final class BridgeClient {
     static final int MAX_RESPONSE_BYTES = 1024 * 1024;
-    private final Enrollment enrollment;
+    private static final int MAX_ERROR_BYTES = 2048;
+    final Enrollment enrollment;
     private final SSLSocketFactory sockets;
-    private final byte[] certificatePin;
+    private final byte[] serverPin;
     private final RelayTransport relay;
+    private volatile String verifiedPublicKeyPin;
 
     BridgeClient(Enrollment enrollment) throws Exception {
         this.enrollment = enrollment;
         if (enrollment.relayKey != null) {
             relay = new RelayTransport(enrollment);
             sockets = null;
-            certificatePin = null;
+            serverPin = null;
             return;
         }
         relay = null;
-        certificatePin = new byte[32];
-        for (int i = 0; i < certificatePin.length; i++) {
-            certificatePin[i] = (byte) Integer.parseInt(enrollment.fingerprint.substring(2 * i, 2 * i + 2), 16);
+        String expectedPin = enrollment.publicKeyPin == null ? enrollment.fingerprint : enrollment.publicKeyPin;
+        serverPin = new byte[32];
+        for (int i = 0; i < serverPin.length; i++) {
+            serverPin[i] = (byte) Integer.parseInt(expectedPin.substring(2 * i, 2 * i + 2), 16);
         }
         SSLContext ssl = SSLContext.getInstance("TLS");
         ssl.init(null, new TrustManager[] { new X509TrustManager() {
@@ -46,6 +51,9 @@ final class BridgeClient {
                     throw new CertificateException("Bridge certificate mismatch");
                 }
                 chain[0].checkValidity();
+                if (enrollment.fingerprint != null && verifiedPublicKeyPin == null) {
+                    verifiedPublicKeyPin = Enrollment.hex(hash(chain[0].getPublicKey().getEncoded()));
+                }
             }
 
             @Override
@@ -67,6 +75,27 @@ final class BridgeClient {
             throw new IOException("Invalid bridge response");
         }
         return response;
+    }
+
+    Enrollment verifiedEnrollment() {
+        String pin = verifiedPublicKeyPin;
+        return pin == null ? enrollment : enrollment.withPublicKeyPin(pin);
+    }
+
+    // Call only after a successful authenticated state refresh.
+    BridgeClient migrateLanPin(PairingStore store) {
+        Enrollment verified = verifiedEnrollment();
+        if (verified != enrollment) {
+            try {
+                BridgeClient upgraded = new BridgeClient(verified);
+                if (store.replaceLanFingerprint(enrollment, verified)) {
+                    return upgraded;
+                }
+            } catch (Exception ignored) {
+                // Keep the old pairing usable if the upgrade cannot be saved.
+            }
+        }
+        return this;
     }
 
     void exchangeBootstrap() throws Exception {
@@ -109,7 +138,7 @@ final class BridgeClient {
         HttpsURLConnection connection = (HttpsURLConnection) enrollment.endpoint.resolve(path).toURL().openConnection();
         try {
             connection.setSSLSocketFactory(sockets);
-            // Pairing binds the host to this certificate. The bridge may have a self-signed IP certificate.
+            // Pairing pins the self-signed bridge at the configured host.
             connection.setHostnameVerifier((host, session) -> {
                 if (!normalizedHost(host).equalsIgnoreCase(normalizedHost(enrollment.endpoint.getHost()))) {
                     return false;
@@ -139,13 +168,21 @@ final class BridgeClient {
             }
             int status = connection.getResponseCode();
             if (status != 200) {
-                throw new HttpError(status);
+                throw HttpError.fromResponse(status, readError(connection));
             }
             try (InputStream in = connection.getInputStream()) {
                 return new JSONObject(readText(in, MAX_RESPONSE_BYTES));
             }
         } finally {
             connection.disconnect();
+        }
+    }
+
+    private static JSONObject readError(HttpsURLConnection connection) {
+        try (InputStream in = connection.getErrorStream()) {
+            return in == null ? null : new JSONObject(readText(in, MAX_ERROR_BYTES));
+        } catch (IOException | JSONException ignored) {
+            return null;
         }
     }
 
@@ -167,10 +204,15 @@ final class BridgeClient {
     }
 
     private boolean matchesPin(Certificate certificate) throws CertificateException {
+        byte[] encoded = enrollment.publicKeyPin == null
+                ? certificate.getEncoded() : certificate.getPublicKey().getEncoded();
+        return MessageDigest.isEqual(serverPin, hash(encoded));
+    }
+
+    private static byte[] hash(byte[] encoded) throws CertificateException {
         try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded());
-            return MessageDigest.isEqual(certificatePin, digest);
-        } catch (Exception ex) {
+            return MessageDigest.getInstance("SHA-256").digest(encoded);
+        } catch (NoSuchAlgorithmException ex) {
             throw new CertificateException("Unable to check bridge certificate", ex);
         }
     }
@@ -181,10 +223,29 @@ final class BridgeClient {
 
     static final class HttpError extends IOException {
         final int status;
+        final String code;
 
-        HttpError(int status) {
+        private HttpError(int status, String code) {
             super("Bridge returned HTTP " + status);
             this.status = status;
+            this.code = code;
+        }
+
+        static HttpError fromResponse(int status, JSONObject body) {
+            String code = body == null || body.isNull("code") ? "" : body.optString("code", "");
+            if (status == 409 && code.isEmpty() && body != null) {
+                switch (body.optString("error", "")) {
+                    case "This request is no longer pending.":
+                        code = "approval_stale";
+                        break;
+                    case "Request expired or already received.":
+                        code = "relay_request_rejected";
+                        break;
+                    default:
+                        break;
+                }
+            }
+            return new HttpError(status, code);
         }
     }
 }

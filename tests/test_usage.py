@@ -1,12 +1,21 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-
 from unittest.mock import patch
 
-from bridge.usage import Usage, _AgyUsage, _agy_binary, _agy_limits, active_usage_summary, quota_pressure, windows_for_model
+from bridge.usage import (
+    Usage,
+    _AgyUsage,
+    _agy_binary,
+    _agy_limits,
+    _probe_agy,
+    active_usage_summary,
+    quota_pressure,
+    windows_for_model,
+)
 
 
 def reported_provider(windows, *, driver="codex", instance="work", observed=None, issue=None):
@@ -237,6 +246,82 @@ class UsageTests(unittest.TestCase):
             with patch("bridge.usage._probe_agy", return_value=None):
                 agy.after = 0
                 self.assertEqual(agy.get(config, provider, wait=True), sample)
+
+    def test_probe_agy_version_checks(self):
+        usage_payload = json.dumps({
+            "status": "SUCCESS",
+            "conversation_id": "",
+            "num_turns": 0,
+            "command": {
+                "name": "usage",
+                "data": {"groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [{
+                        "id": "gemini-5h",
+                        "window": "5h",
+                        "name": "Five Hour Limit Remaining",
+                        "remaining_fraction": 0.75,
+                    }],
+                }]},
+            },
+        })
+
+        for rejected in ("1.4.9\n", "dev\n"):
+            with self.subTest(version=rejected.strip()):
+                calls = []
+
+                def fake_run(cmd, **_kwargs):
+                    calls.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 0, stdout=rejected)
+
+                with patch("bridge.usage.subprocess.run", side_effect=fake_run):
+                    self.assertIsNone(_probe_agy(Path("/usr/bin/agy"), Path("/tmp/profile")))
+                self.assertEqual(len(calls), 1)
+
+        for accepted in ("1.5.0\n", "2.0.0\n", "2.10.1\n"):
+            with self.subTest(version=accepted.strip()):
+                calls = []
+                envs = []
+
+                def fake_run(cmd, **kwargs):
+                    calls.append(cmd)
+                    envs.append(kwargs["env"])
+                    stdout = accepted if "--version" in cmd else usage_payload
+                    return subprocess.CompletedProcess(cmd, 0, stdout=stdout)
+
+                with patch("bridge.usage.subprocess.run", side_effect=fake_run):
+                    result = _probe_agy(Path("/usr/bin/agy"), Path("/tmp/profile"))
+                self.assertIsNotNone(result)
+                self.assertEqual(result["windows"][0]["usedPercent"], 25.0)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(envs[0]["GEMINI_HOME"], "/tmp/profile")
+                self.assertEqual(envs[0]["AGY_ACP_FORCE_FILE_STORAGE"], "1")
+                self.assertEqual(envs[0]["BROWSER"], "/bin/false")
+
+    def test_active_usage_uses_supplied_shell_without_get(self):
+        rows = [
+            {"provider_id": "codex", "provider": "Codex", "driver": "codex",
+             "window_id": "primary", "kind": "session", "label": "Session", "used_percent": 15, "status": "fresh"},
+        ]
+        shell = {
+            "threads": [{
+                "id": "t1",
+                "status": "running",
+                "activeRunId": "run-1",
+                "modelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+            }],
+        }
+        summary = Usage(get=None).active_usage(rows, shell=shell)
+        self.assertEqual(summary["provider_id"], "codex")
+        self.assertTrue(summary["working"])
+        self.assertEqual(summary["session"]["used_percent"], 15)
+
+        called = []
+        summary_with_guard = Usage(get=lambda path: called.append(path)).active_usage(rows, shell=shell)
+        self.assertEqual(summary_with_guard, summary)
+        self.assertEqual(called, [])
+        self.assertIsNone(Usage(get=None).active_usage(rows))
+        self.assertIsNone(Usage(get=None).active_usage(rows, shell="invalid"))
 
 
 if __name__ == "__main__":

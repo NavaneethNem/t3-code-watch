@@ -12,11 +12,14 @@ import org.json.JSONObject;
 final class Enrollment {
     final URI endpoint;
     final String fingerprint;
+    final String publicKeyPin;
     final String relayKey;
+    final String relayAccess;
     final String token;
     final String bootstrap;
 
-    private Enrollment(String address, String fingerprint, String relayKey, String token, String bootstrap) {
+    private Enrollment(String address, String fingerprint, String publicKeyPin, String relayKey,
+            String relayAccess, String token, String bootstrap) {
         endpoint = URI.create(address);
         String path = endpoint.getRawPath();
         if (!"https".equalsIgnoreCase(endpoint.getScheme()) || endpoint.getHost() == null
@@ -26,12 +29,19 @@ final class Enrollment {
             throw new IllegalArgumentException("Use the HTTPS bridge address from your computer.");
         }
         boolean relay = relayKey != null;
-        if ((relay ? fingerprint != null || !relayKey.matches("[A-Za-z0-9_-]{500,640}")
-                : !isKey(fingerprint)) || !isKey(token) || (bootstrap != null && !isKey(bootstrap))) {
+        boolean validLanPin = publicKeyPin == null ? isKey(fingerprint)
+                : fingerprint == null && isKey(publicKeyPin);
+        boolean validTransport = relay
+                ? fingerprint == null && publicKeyPin == null && relayKey.matches("[A-Za-z0-9_-]{500,640}")
+                        && (relayAccess == null || isKey(relayAccess))
+                : relayAccess == null && validLanPin;
+        if (!validTransport || !isKey(token) || (bootstrap != null && !isKey(bootstrap))) {
             throw new IllegalArgumentException("Copy the full pairing code from your computer.");
         }
         this.fingerprint = fingerprint;
+        this.publicKeyPin = publicKeyPin;
         this.relayKey = relayKey;
+        this.relayAccess = relayAccess;
         this.token = token;
         this.bootstrap = bootstrap;
     }
@@ -54,10 +64,12 @@ final class Enrollment {
             }
             boolean hasToken = fields.containsKey("token");
             boolean hasBootstrap = fields.containsKey("bootstrap");
-            if (fields.size() != 3 || !fields.containsKey("endpoint") || hasToken == hasBootstrap) {
+            int expectedFields = fields.containsKey("relay_access") ? 4 : 3;
+            if (fields.size() != expectedFields || !fields.containsKey("endpoint") || hasToken == hasBootstrap) {
                 throw new IllegalArgumentException();
             }
-            return new Enrollment(fields.get("endpoint"), fields.get("fingerprint"), fields.get("relay_key"),
+            return new Enrollment(fields.get("endpoint"), fields.get("fingerprint"), fields.get("public_key_pin"),
+                    fields.get("relay_key"), fields.get("relay_access"),
                     hasToken ? fields.get("token") : randomToken(), fields.get("bootstrap"));
         } catch (Exception ex) {
             // URI parse failures may contain the supplied pairing code.
@@ -69,20 +81,28 @@ final class Enrollment {
         JSONObject value = new JSONObject(json);
         return new Enrollment(
                 value.getString("endpoint"),
-                value.isNull("fingerprint") ? null : value.getString("fingerprint"),
-                value.isNull("relay_key") ? null : value.getString("relay_key"),
+                nullableString(value, "fingerprint"), nullableString(value, "public_key_pin"),
+                nullableString(value, "relay_key"), nullableString(value, "relay_access"),
                 value.getString("token"),
-                value.isNull("bootstrap") ? null : value.getString("bootstrap"));
+                nullableString(value, "bootstrap"));
     }
 
     JSONObject toJson() throws JSONException {
         return new JSONObject().put("endpoint", endpoint.toASCIIString()).put("fingerprint", fingerprint)
-                .put("relay_key", relayKey)
+                .put("public_key_pin", publicKeyPin).put("relay_key", relayKey).put("relay_access", relayAccess)
                 .put("token", token).put("bootstrap", bootstrap);
     }
 
     Enrollment complete() {
-        return new Enrollment(endpoint.toASCIIString(), fingerprint, relayKey, token, null);
+        return new Enrollment(endpoint.toASCIIString(), fingerprint, publicKeyPin, relayKey, relayAccess, token, null);
+    }
+
+    Enrollment withPublicKeyPin(String pin) {
+        return new Enrollment(endpoint.toASCIIString(), null, pin, null, null, token, bootstrap);
+    }
+
+    private static String nullableString(JSONObject value, String name) throws JSONException {
+        return value.isNull(name) ? null : value.getString(name);
     }
 
     private static boolean isKey(String value) {
@@ -92,6 +112,10 @@ final class Enrollment {
     private static String randomToken() {
         byte[] bytes = new byte[32];
         new SecureRandom().nextBytes(bytes);
+        return hex(bytes);
+    }
+
+    static String hex(byte[] bytes) {
         char[] hex = "0123456789abcdef".toCharArray();
         char[] result = new char[bytes.length * 2];
         for (int i = 0; i < bytes.length; i++) {

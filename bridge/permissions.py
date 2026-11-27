@@ -3,47 +3,25 @@
 import re
 import uuid
 
+from .errors import InvalidModelSelection, InvalidPermissionMode, UnknownThread
 from .t3 import T3Error
-from .usage import _is_subagent, _parse_ts
+from .threads import is_subagent, parse_timestamp, thread_working
 
 RUNTIME_MODES = ("approval-required", "auto-accept-edits", "full-access")
 THREAD_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,199}\Z")
-_ACTIVE_STATUSES = frozenset(("running", "starting", "preparing", "queued", "waiting"))
 _REASONING_IDS = ("reasoningEffort", "effort", "thought_level", "thinking")
 _MAX_THREADS = 12
 
 
-class UnknownThread(LookupError):
-    """The selected thread is missing or no longer active."""
-
-
-class InvalidPermissionMode(ValueError):
-    """The thread ID or requested permission mode is invalid."""
-
-
-class InvalidModelSelection(ValueError):
-    """The thread ID, provider, model, or thinking option is invalid."""
-
-
-def _thread_working(thread):
-    return bool(
-        thread.get("activeRunId") is not None
-        or thread.get("pendingRuntimeRequest") is not None
-        or thread.get("pendingBackgroundTasks")
-        or thread.get("activityRunStatus") is not None
-        or thread.get("status") in _ACTIVE_STATUSES
-    )
-
-
 def _thread_timestamp(thread):
     return max(
-        _parse_ts(thread.get("activityRunStartedAt")),
-        _parse_ts(thread.get("latestRunCompletedAt")),
-        _parse_ts(thread.get("latestRunStartedAt")),
-        _parse_ts(thread.get("latestRunRequestedAt")),
-        _parse_ts(thread.get("latestUserMessageAt")),
-        _parse_ts(thread.get("updatedAt")),
-        _parse_ts(thread.get("createdAt")),
+        parse_timestamp(thread.get("activityRunStartedAt")),
+        parse_timestamp(thread.get("latestRunCompletedAt")),
+        parse_timestamp(thread.get("latestRunStartedAt")),
+        parse_timestamp(thread.get("latestRunRequestedAt")),
+        parse_timestamp(thread.get("latestUserMessageAt")),
+        parse_timestamp(thread.get("updatedAt")),
+        parse_timestamp(thread.get("createdAt")),
     )
 
 
@@ -143,7 +121,8 @@ def project_catalog(config):
 def _disabled_providers_for_project(config, project_id):
     if not config or not project_id:
         return []
-    override = (config.get("settings") or {}).get("projectSettingsOverrides", {}).get(project_id, {})
+    overrides = (config.get("settings") or {}).get("projectSettingsOverrides") or {}
+    override = overrides.get(project_id) or {}
     instances = override.get("providerInstances") or {}
     return sorted(
         pid for pid, cfg in instances.items()
@@ -209,18 +188,18 @@ def project_threads(threads, config=None):
     ]
     active = [
         thread for thread in live
-        if _thread_working(thread)
+        if thread_working(thread)
         or (
-            not _is_subagent(thread)
+            not is_subagent(thread)
             and thread.get("settledAt") is None
             and thread.get("settledOverride") != "settled"
         )
     ]
-    chosen = active or [thread for thread in live if not _is_subagent(thread)]
+    chosen = active or [thread for thread in live if not is_subagent(thread)]
     chosen.sort(
         key=lambda thread: (
-            1 if _thread_working(thread) else 0,
-            0 if _is_subagent(thread) else 1,
+            1 if thread_working(thread) else 0,
+            0 if is_subagent(thread) else 1,
             _thread_timestamp(thread),
         ),
         reverse=True,
@@ -236,7 +215,7 @@ def project_threads(threads, config=None):
             "id": thread["id"],
             "title": title,
             "runtime_mode": thread.get("runtimeMode") or "",
-            "working": _thread_working(thread),
+            "working": thread_working(thread),
         }
         if provider_id:
             entry["provider_id"] = provider_id[:40]
@@ -269,8 +248,9 @@ class Permissions:
                 return cfg
         return self._client.rpc("server.getConfig", {})
 
-    def list_threads(self, config=None):
-        shell = self._client.get("/api/orchestration/shell?omitIdleSubagents=1")
+    def list_threads(self, config=None, *, shell=None):
+        if shell is None:
+            shell = self._client.get("/api/orchestration/shell?omitIdleSubagents=1")
         if config is None and self._config_fn is not None:
             config = self._config_fn()
         return project_threads(shell.get("threads", []), config=config)

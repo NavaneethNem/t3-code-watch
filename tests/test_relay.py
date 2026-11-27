@@ -1,15 +1,15 @@
 import asyncio
 import base64
 import hashlib
+import http.client
 import json
 import secrets
-import ssl
 import tempfile
-import threading
 import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
@@ -18,11 +18,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from bridge.approvals import StaleApproval, UnsupportedDecision
-from bridge.credentials import Credentials, tls_files
+from bridge.credentials import Credentials
 from bridge.relay import (
     ACCESS_CONTEXT,
     CLOCK_WINDOW,
+    MAX_REPLAYS,
     REQUEST_CONTEXT,
     RESPONSE_CONTEXT,
     Relay,
@@ -30,9 +30,11 @@ from bridge.relay import (
     normalize_endpoint,
     prepare,
     relay_pairing_fields,
+    relay_reachable,
     relay_settings,
+    set_endpoint,
 )
-from bridge.server import Bridge, Server
+from bridge.server import Bridge
 from tests.test_bridge import FakeApprovals, FakeUsage
 
 OAEP = padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
@@ -64,9 +66,6 @@ class RelayTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.dir = Path(directory.name)
         self.credentials = Credentials(self.dir)
-        cert, key = tls_files(self.dir, create=True)
-        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.tls.load_cert_chain(cert, key)
         self.bindings_path = self.dir / "bindings.json"
         prepare(self.dir, self.bindings_path)
         self.bindings = json.loads(self.bindings_path.read_text(encoding="utf-8"))
@@ -77,12 +76,35 @@ class RelayTest(unittest.TestCase):
         self.public_key = serialization.load_der_public_key(raw_der)
 
     def test_prepare_pairing_fields_and_endpoint_validation(self):
+        self.assertEqual(len(self.bindings["WATCH_HOST_ACCESS"]), 64)
+        self.assertEqual(len(self.bindings["WATCH_CLIENT_ACCESS"]), 64)
+        self.assertEqual(self.settings["host_access"], self.bindings["WATCH_HOST_ACCESS"])
+        self.assertEqual(self.settings["pending_client_access"], self.bindings["WATCH_CLIENT_ACCESS"])
+        self.assertNotIn("client_access", self.settings)
         self.assertEqual(self.fields["endpoint"], "https://t3-watch-relay.example.workers.dev")
         self.assertTrue(500 <= len(self.fields["relay_key"]) <= 640)
+        self.assertNotIn("relay_access", self.fields)
         raw_der = base64.urlsafe_b64decode(self.fields["relay_key"] + "=" * (-len(self.fields["relay_key"]) % 4))
-        self.assertEqual(client_access(raw_der), self.bindings["WATCH_CLIENT_ACCESS"])
-        self.assertEqual(hashlib.sha256(ACCESS_CONTEXT + raw_der).hexdigest(), self.bindings["WATCH_CLIENT_ACCESS"])
+        self.assertEqual(client_access(raw_der), hashlib.sha256(ACCESS_CONTEXT + raw_der).hexdigest())
         self.assertEqual((self.dir / "relay.key").stat().st_mode & 0o777, 0o600)
+
+        activated = set_endpoint(self.dir, "https://t3-watch-relay.example.workers.dev:443/")
+        self.assertEqual(activated["endpoint"], "https://t3-watch-relay.example.workers.dev")
+        self.assertNotIn("pending_client_access", activated)
+        self.assertEqual(activated["client_access"], self.bindings["WATCH_CLIENT_ACCESS"])
+        self.assertEqual(relay_settings(self.dir), activated)
+        active_fields = relay_pairing_fields(self.dir, activated)
+        self.assertEqual(active_fields["relay_access"], self.bindings["WATCH_CLIENT_ACCESS"])
+
+        second_bindings = self.dir / "bindings-2.json"
+        prepare(self.dir, second_bindings)
+        self.assertEqual(json.loads(second_bindings.read_text(encoding="utf-8")), self.bindings)
+        self.assertEqual(relay_settings(self.dir), activated)
+
+        with tempfile.TemporaryDirectory() as empty_dir:
+            with self.assertRaises(ValueError):
+                set_endpoint(Path(empty_dir), "https://t3-watch-relay.example.workers.dev")
+
         self.assertEqual(normalize_endpoint("https://t3-watch-relay.example.workers.dev:443/"),
                          "https://t3-watch-relay.example.workers.dev")
         for bad in (
@@ -97,85 +119,204 @@ class RelayTest(unittest.TestCase):
 
     def test_exchange_roundtrip_tamper_replay_and_clock_skew(self):
         approvals = FakeApprovals()
-        bridge = Bridge(self.credentials, FakeUsage(), approvals, StaleApproval, UnsupportedDecision)
-        with Server(("127.0.0.1", 0), self.tls, bridge) as server:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                relay = Relay(self.dir, self.settings, server.server_address)
-                bootstrap = self.credentials.issue("Smoke Watch")
-                token = "a" * 64
+        bridge = Bridge(self.credentials, FakeUsage(), approvals)
+        self.addCleanup(bridge.close)
+        relay = Relay(bridge, self.settings)
+        bootstrap = self.credentials.issue("Smoke Watch")
+        token = "a" * 64
 
-                ident, aes_key, pkt = seal_packet(self.public_key, "/v1/pair", bootstrap, {"token": token})
-                reply = relay.exchange(pkt)
-                decoded = unseal_reply(aes_key, reply)
-                self.assertEqual(decoded, {"id": ident, "status": 200, "data": {"ok": True}})
+        ident, aes_key, pkt = seal_packet(self.public_key, "/v1/pair", bootstrap, {"token": token})
+        reply = relay.exchange(pkt)
+        decoded = unseal_reply(aes_key, reply)
+        self.assertEqual(decoded, {"id": ident, "status": 200, "data": {"ok": True}})
 
-                # Re-using the same AES key / wrong direction AAD fails decryption.
-                with self.assertRaises(InvalidTag):
-                    unseal_reply(aes_key, reply, aad=REQUEST_CONTEXT)
+        # Re-using the same AES key / wrong direction AAD fails decryption.
+        with self.assertRaises(InvalidTag):
+            unseal_reply(aes_key, reply, aad=REQUEST_CONTEXT)
 
-                # Replay of the exact packet id returns encrypted 409.
-                replayed = unseal_reply(aes_key, relay.exchange(pkt))
-                self.assertEqual(replayed["id"], ident)
-                self.assertEqual(replayed["status"], 409)
+        # Replay of the exact POST packet id returns encrypted 409 relay_replay.
+        replayed = unseal_reply(aes_key, relay.exchange(pkt))
+        self.assertEqual(replayed["id"], ident)
+        self.assertEqual(replayed["status"], 409)
+        self.assertEqual(replayed["data"]["code"], "relay_replay")
 
-                # Clock skew outside window returns encrypted 409.
-                skew_id, skew_key, skew_pkt = seal_packet(
-                    self.public_key, "/v1/state", token, ts=int(time.time()) - CLOCK_WINDOW - 5,
-                )
-                skewed = unseal_reply(skew_key, relay.exchange(skew_pkt))
-                self.assertEqual((skewed["id"], skewed["status"]), (skew_id, 409))
+        # Clock skew outside window returns encrypted 422 relay_clock_skew with server_time.
+        for offset in (-CLOCK_WINDOW - 5, CLOCK_WINDOW + 5):
+            skew_id, skew_key, skew_pkt = seal_packet(
+                self.public_key, "/v1/state", token, ts=int(time.time()) + offset,
+            )
+            now = int(time.time())
+            skewed = unseal_reply(skew_key, relay.exchange(skew_pkt))
+            self.assertEqual((skewed["id"], skewed["status"]), (skew_id, 422))
+            self.assertEqual(skewed["data"]["code"], "relay_clock_skew")
+            self.assertIsInstance(skewed["data"]["server_time"], int)
+            self.assertLessEqual(abs(skewed["data"]["server_time"] - now), 5)
 
-                # Tamper checks: flipped tag/ciphertext, wrong AAD, bad version, wrong key, disallowed route.
-                bad_tag = bytearray(pkt)
-                bad_tag[-1] ^= 0xFF
-                self.assertIsNone(relay.exchange(bytes(bad_tag)))
+        # Tamper checks: flipped tag/ciphertext, wrong AAD, bad version, wrong key, disallowed route.
+        bad_tag = bytearray(pkt)
+        bad_tag[-1] ^= 0xFF
+        self.assertIsNone(relay.exchange(bytes(bad_tag)))
 
-                bad_rsa = bytearray(pkt)
-                bad_rsa[10] ^= 0xFF
-                self.assertIsNone(relay.exchange(bytes(bad_rsa)))
+        bad_rsa = bytearray(pkt)
+        bad_rsa[10] ^= 0xFF
+        self.assertIsNone(relay.exchange(bytes(bad_rsa)))
 
-                bad_ver = b"\x02" + pkt[1:]
-                self.assertIsNone(relay.exchange(bad_ver))
+        bad_ver = b"\x02" + pkt[1:]
+        self.assertIsNone(relay.exchange(bad_ver))
 
-                _, _, wrong_aad = seal_packet(self.public_key, "/v1/state", token, aad=RESPONSE_CONTEXT)
-                self.assertIsNone(relay.exchange(wrong_aad))
+        _, _, wrong_aad = seal_packet(self.public_key, "/v1/state", token, aad=RESPONSE_CONTEXT)
+        self.assertIsNone(relay.exchange(wrong_aad))
 
-                other_key = rsa.generate_private_key(public_exponent=65537, key_size=3072).public_key()
-                _, _, wrong_key_pkt = seal_packet(other_key, "/v1/state", token)
-                self.assertIsNone(relay.exchange(wrong_key_pkt))
+        other_key = rsa.generate_private_key(public_exponent=65537, key_size=3072).public_key()
+        _, _, wrong_key_pkt = seal_packet(other_key, "/v1/state", token)
+        self.assertIsNone(relay.exchange(wrong_key_pkt))
 
-                _, _, bad_path_pkt = seal_packet(self.public_key, "/etc/passwd", token)
-                self.assertIsNone(relay.exchange(bad_path_pkt))
+        _, _, bad_path_pkt = seal_packet(self.public_key, "/etc/passwd", token)
+        self.assertIsNone(relay.exchange(bad_path_pkt))
 
-                # State + explicit deny decision roundtrip.
-                st_id, st_key, st_pkt = seal_packet(self.public_key, "/v1/state", token)
-                state = unseal_reply(st_key, relay.exchange(st_pkt))
-                self.assertEqual(state["id"], st_id)
-                self.assertEqual(state["status"], 200)
-                self.assertEqual(state["data"]["approvals"][0]["id"], "example")
+        # State + explicit deny decision roundtrip.
+        st_id, st_key, st_pkt = seal_packet(self.public_key, "/v1/state", token)
+        state = unseal_reply(st_key, relay.exchange(st_pkt))
+        self.assertEqual(state["id"], st_id)
+        self.assertEqual(state["status"], 200)
+        self.assertEqual(state["data"]["approvals"][0]["id"], "example")
 
-                dec_id, dec_key, dec_pkt = seal_packet(
-                    self.public_key, "/v1/approvals/decision", token, {"id": "example", "decision": "deny"},
-                )
-                decided = unseal_reply(dec_key, relay.exchange(dec_pkt))
-                self.assertEqual((decided["id"], decided["status"]), (dec_id, 200))
-                self.assertEqual(approvals.decisions, [("example", "deny")])
-            finally:
-                server.shutdown()
-                thread.join()
-                bridge.close()
+        dec_id, dec_key, dec_pkt = seal_packet(
+            self.public_key, "/v1/approvals/decision", token, {"id": "example", "decision": "deny"},
+        )
+        decided = unseal_reply(dec_key, relay.exchange(dec_pkt))
+        self.assertEqual((decided["id"], decided["status"]), (dec_id, 200))
+        self.assertEqual(approvals.decisions, [("example", "deny")])
+
+    def test_post_only_replay_cache_and_busy_limit(self):
+        approvals = FakeApprovals()
+        bridge = Bridge(self.credentials, FakeUsage(), approvals)
+        self.addCleanup(bridge.close)
+        relay = Relay(bridge, self.settings)
+        token = "e" * 64
+        self.assertTrue(self.credentials.pair(self.credentials.issue("Watch"), token))
+
+        # GET /v1/state is read-only/idempotent and does not record or reject identical frame IDs.
+        fixed_get_id = str(uuid.uuid4())
+        _, get_key_1, get_pkt_1 = seal_packet(self.public_key, "/v1/state", token, ident=fixed_get_id)
+        _, get_key_2, get_pkt_2 = seal_packet(self.public_key, "/v1/state", token, ident=fixed_get_id)
+        self.assertEqual(unseal_reply(get_key_1, relay.exchange(get_pkt_1))["status"], 200)
+        self.assertEqual(unseal_reply(get_key_2, relay.exchange(get_pkt_2))["status"], 200)
+        self.assertEqual(relay.replays, {})
+
+        # Identical frame ID on POST returns 409 relay_replay without re-running the decision.
+        fixed_post_id = str(uuid.uuid4())
+        _, post_key, post_pkt = seal_packet(
+            self.public_key, "/v1/approvals/decision", token, {"id": "example", "decision": "deny"}, ident=fixed_post_id,
+        )
+        self.assertEqual(unseal_reply(post_key, relay.exchange(post_pkt))["status"], 200)
+        replayed = unseal_reply(post_key, relay.exchange(post_pkt))
+        self.assertEqual(replayed["status"], 409)
+        self.assertEqual(replayed["data"]["code"], "relay_replay")
+        self.assertEqual(approvals.decisions, [("example", "deny")])
+
+        # Full replay cache of MAX_REPLAYS unexpired entries returns 503 relay_busy.
+        future = time.monotonic() + 60
+        relay.replays = {f"frame-{i}": future for i in range(MAX_REPLAYS)}
+        approvals.pending["second"] = {
+            "id": "second", "thread": "Thread", "command": "pwd", "requested_at": "2026-11-26T19:01:00Z",
+        }
+        _, busy_key, busy_pkt = seal_packet(
+            self.public_key, "/v1/approvals/decision", token, {"id": "second", "decision": "approve"},
+        )
+        busy = unseal_reply(busy_key, relay.exchange(busy_pkt))
+        self.assertEqual(busy["status"], 503)
+        self.assertEqual(busy["data"]["code"], "relay_busy")
+        self.assertIn("second", approvals.pending)
+
+        # Once the oldest entry expires, mark() evicts it and allows the POST through.
+        relay.replays = {"expired-0": time.monotonic() - 1, **{f"frame-{i}": future for i in range(MAX_REPLAYS - 1)}}
+        _, ok_key, ok_pkt = seal_packet(
+            self.public_key, "/v1/approvals/decision", token, {"id": "second", "decision": "approve"},
+        )
+        accepted = unseal_reply(ok_key, relay.exchange(ok_pkt))
+        self.assertEqual(accepted["status"], 200)
+        self.assertNotIn("expired-0", relay.replays)
+        self.assertEqual(approvals.decisions[-1], ("second", "approve"))
+
+    def test_relay_reachable(self):
+        active_settings = set_endpoint(self.dir, "https://t3-watch-relay.example.workers.dev")
+        bridge = Bridge(self.credentials, FakeUsage(), FakeApprovals())
+        self.addCleanup(bridge.close)
+        relay = Relay(bridge, active_settings)
+        seen = []
+
+        def make_conn_factory(mode):
+            class FakeResponse:
+                def __init__(self, status, data):
+                    self.status = status
+                    self._data = data
+
+                def read(self, _limit=None):
+                    return self._data
+
+            class FakeHTTPSConnection:
+                def __init__(self, host, timeout=None):
+                    self.host = host
+                    self.timeout = timeout
+                    self._response = None
+                    self.closed = False
+
+                def request(self, method, path, body=None, headers=None):
+                    seen.append((self.host, method, path, headers, self))
+                    if mode == "network_error":
+                        raise OSError("connection refused")
+                    if mode == "http_error":
+                        raise http.client.HTTPException("bad response")
+                    if mode == "bad_status":
+                        self._response = FakeResponse(503, b"")
+                        return
+                    if mode == "bad_reply":
+                        self._response = FakeResponse(200, b"corrupt")
+                        return
+                    if mode == "wrong_inner_status":
+                        aes = AESGCM(relay.key.decrypt(body[1:385], OAEP))
+                        req = json.loads(aes.decrypt(body[385:397], body[397:], REQUEST_CONTEXT))
+                        self._response = FakeResponse(200, relay.seal(aes, req["id"], 200, {"ok": True}))
+                        return
+                    reply = relay.exchange(body)
+                    self._response = FakeResponse(200, reply)
+
+                def getresponse(self):
+                    return self._response
+
+                def close(self):
+                    self.closed = True
+
+            return FakeHTTPSConnection
+
+        with patch("bridge.relay.http.client.HTTPSConnection", make_conn_factory("ok")):
+            self.assertTrue(relay_reachable(self.dir, active_settings))
+        host, method, path, headers, conn = seen[-1]
+        self.assertEqual((host, method, path), ("t3-watch-relay.example.workers.dev", "POST", "/v1/rpc"))
+        self.assertEqual(headers["Authorization"], f"Bearer {active_settings['client_access']}")
+        self.assertEqual(headers["Content-Type"], "application/octet-stream")
+        self.assertTrue(conn.closed)
+
+        # Fallback to deterministic client_access(der) when client_access is absent from settings.
+        fallback_settings = {"endpoint": active_settings["endpoint"], "host_access": active_settings["host_access"]}
+        with patch("bridge.relay.http.client.HTTPSConnection", make_conn_factory("ok")):
+            self.assertTrue(relay_reachable(self.dir, fallback_settings))
+        raw_der = base64.urlsafe_b64decode(self.fields["relay_key"] + "=" * (-len(self.fields["relay_key"]) % 4))
+        self.assertEqual(seen[-1][3]["Authorization"], f"Bearer {client_access(raw_der)}")
+
+        for failure_mode in ("bad_status", "network_error", "http_error", "bad_reply", "wrong_inner_status"):
+            with self.subTest(mode=failure_mode):
+                with patch("bridge.relay.http.client.HTTPSConnection", make_conn_factory(failure_mode)):
+                    self.assertFalse(relay_reachable(self.dir, active_settings))
+                self.assertTrue(seen[-1][4].closed)
 
     def test_synthetic_relay_worker_roundtrip_and_reconnect(self):
         asyncio.run(self._run_synthetic_relay())
 
     async def _run_synthetic_relay(self):
         approvals = FakeApprovals()
-        bridge = Bridge(self.credentials, FakeUsage(), approvals, StaleApproval, UnsupportedDecision)
-        server = Server(("127.0.0.1", 0), self.tls, bridge)
-        serving = threading.Thread(target=server.serve_forever, daemon=True)
-        serving.start()
+        bridge = Bridge(self.credentials, FakeUsage(), approvals)
 
         host_access = self.bindings["WATCH_HOST_ACCESS"]
         watch_access = self.bindings["WATCH_CLIENT_ACCESS"]
@@ -240,7 +381,7 @@ class RelayTest(unittest.TestCase):
         port = site._server.sockets[0].getsockname()[1]
 
         local_settings = {"endpoint": f"http://127.0.0.1:{port}", "host_access": host_access}
-        relay = Relay(self.dir, local_settings, server.server_address)
+        relay = Relay(bridge, local_settings)
         relay_task = asyncio.create_task(relay.run())
 
         try:
@@ -315,9 +456,6 @@ class RelayTest(unittest.TestCase):
             except asyncio.CancelledError:
                 pass
             await runner.cleanup()
-            server.shutdown()
-            server.server_close()
-            serving.join()
             bridge.close()
 
 

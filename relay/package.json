@@ -1,0 +1,11 @@
+{
+  "name": "t3-watch-relay-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test worker.test.mjs"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261123.1-beta"
+  }
+}

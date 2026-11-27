@@ -11,6 +11,7 @@ build/
 # Android / Gradle
 .gradle/
 watch/.gradle/
+watch/.kotlin/
 watch/build/
 watch/local.properties
 local.properties
@@ -25,11 +26,14 @@ local.properties
 relay/.wrangler/
 node_modules/
 .dev.vars
+.dev.vars.*
 .env
 .env.*
 bindings.json
 enrollment.txt
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
 *.pem
 *.key
