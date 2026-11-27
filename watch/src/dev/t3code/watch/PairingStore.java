@@ -22,6 +22,16 @@ final class PairingStore {
     private static final int IV_BYTES = 12;
     private final SharedPreferences preferences;
 
+    static final class Offer {
+        final Enrollment enrollment;
+        final String digest;
+
+        Offer(Enrollment enrollment, String digest) {
+            this.enrollment = enrollment;
+            this.digest = digest;
+        }
+    }
+
     PairingStore(Context context) {
         preferences = context.getSharedPreferences("pairing", Context.MODE_PRIVATE);
     }
@@ -31,7 +41,17 @@ final class PairingStore {
     }
 
     Enrollment load() throws Exception {
-        String stored = preferences.getString("enrollment", null);
+        return load("enrollment");
+    }
+
+    Offer loadReplacement() throws Exception {
+        Enrollment replacement = load("replacement");
+        String digest = preferences.getString("replacement_digest", null);
+        return replacement == null || digest == null ? null : new Offer(replacement, digest);
+    }
+
+    private Enrollment load(String entry) throws Exception {
+        String stored = preferences.getString(entry, null);
         if (stored == null) {
             return null;
         }
@@ -46,6 +66,34 @@ final class PairingStore {
     }
 
     void save(Enrollment enrollment, String assetDigest) throws Exception {
+        SharedPreferences.Editor change = clearReplacement()
+                .putString("enrollment", encrypt(enrollment));
+        markImported(change, assetDigest);
+        if (!change.commit()) {
+            throw new IOException("Unable to save pairing data");
+        }
+    }
+
+    void stageReplacement(Enrollment enrollment, String digest) throws Exception {
+        if (!preferences.edit().putString("replacement", encrypt(enrollment))
+                .putString("replacement_digest", digest).commit()) {
+            throw new IOException("Unable to save pending relay pairing");
+        }
+    }
+
+    void dismissReplacement(String digest) throws IOException {
+        SharedPreferences.Editor change = clearReplacement();
+        markImported(change, digest);
+        if (!change.commit()) {
+            throw new IOException("Unable to dismiss relay pairing");
+        }
+    }
+
+    private SharedPreferences.Editor clearReplacement() {
+        return preferences.edit().remove("replacement").remove("replacement_digest");
+    }
+
+    private String encrypt(Enrollment enrollment) throws Exception {
         Cipher cipher = Cipher.getInstance(CIPHER);
         cipher.init(Cipher.ENCRYPT_MODE, key(true));
         byte[] encrypted = cipher.doFinal(enrollment.toJson().toString().getBytes(StandardCharsets.UTF_8));
@@ -56,15 +104,14 @@ final class PairingStore {
         byte[] bytes = new byte[IV_BYTES + encrypted.length];
         System.arraycopy(iv, 0, bytes, 0, IV_BYTES);
         System.arraycopy(encrypted, 0, bytes, IV_BYTES, encrypted.length);
-        SharedPreferences.Editor change = preferences.edit()
-                .putString("enrollment", Base64.encodeToString(bytes, Base64.NO_WRAP));
+        return Base64.encodeToString(bytes, Base64.NO_WRAP);
+    }
+
+    private void markImported(SharedPreferences.Editor change, String assetDigest) {
         if (assetDigest != null) {
             Set<String> consumed = new HashSet<>(consumedAssets());
             consumed.add(assetDigest);
             change.putStringSet("consumed_assets", consumed);
-        }
-        if (!change.commit()) {
-            throw new IOException("Unable to save pairing data");
         }
     }
 
@@ -77,7 +124,7 @@ final class PairingStore {
     }
 
     void forget() throws IOException {
-        if (!preferences.edit().remove("enrollment").commit()) {
+        if (!clearReplacement().remove("enrollment").commit()) {
             throw new IOException("Unable to clear pairing data");
         }
     }

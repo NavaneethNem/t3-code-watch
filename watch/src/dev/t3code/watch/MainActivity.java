@@ -35,6 +35,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.window.OnBackInvokedDispatcher;
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -61,7 +62,7 @@ public final class MainActivity extends Activity {
     private static final int REQ_NOTIF_PERMISSION = 41;
 
     private enum Screen {
-        START, PAIR, HOME, REQUESTS, REVIEW, CONFIRM, THREADS, THREAD,
+        START, PAIR, REPLACE_PAIRING, HOME, REQUESTS, REVIEW, CONFIRM, THREADS, THREAD,
         PERMISSIONS, CONFIRM_PERMISSION, PROVIDERS, MODELS, THINKING, CONFIRM_MODEL, SETTINGS, ALERTS, FORGET
     }
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -186,6 +187,9 @@ public final class MainActivity extends Activity {
         pendingOpenRequest = null;
         pendingOpenLimits = false;
         switch (screen) {
+            case REPLACE_PAIRING:
+                keepPairing();
+                break;
             case CONFIRM_PERMISSION:
                 navigate(Screen.PERMISSIONS);
                 break;
@@ -228,37 +232,32 @@ public final class MainActivity extends Activity {
     private void restorePairing() {
         try {
             Enrollment saved = store.load();
-            if (saved != null && saved.bootstrap == null) {
-                Enrollment paired = saved;
-                BridgeClient restored = new BridgeClient(paired);
-                onUi(() -> {
-                    enrollment = paired;
-                    client = restored;
-                    AlertScheduler.syncSchedule(this, true);
-                    ensureNotificationPermission();
-                    applyPendingLaunch();
-                    refresh(false);
-                });
-                return;
-            }
-            String assetDigest = null;
-            try (InputStream asset = getAssets().open("enrollment.txt")) {
-                String code = BridgeClient.readText(asset, 4096).trim();
-                MessageDigest sha = MessageDigest.getInstance("SHA-256");
-                String digest = Base64.encodeToString(sha.digest(code.getBytes(StandardCharsets.UTF_8)), Base64.NO_WRAP);
-                if (!store.hasImportedAsset(digest)) {
-                    saved = Enrollment.fromPairingCode(code);
-                    assetDigest = digest;
-                }
-            } catch (FileNotFoundException ignored) {
-                // Public APKs use the pairing screen.
-            } catch (IllegalArgumentException invalidAsset) {
+            PairingStore.Offer bundled = null;
+            try {
+                bundled = readBundledPairing();
+            } catch (IOException | IllegalArgumentException invalidAsset) {
                 if (saved == null) {
                     throw invalidAsset;
                 }
             }
-            Enrollment restored = saved;
-            String restoredDigest = assetDigest;
+            if (saved != null && saved.bootstrap == null) {
+                BridgeClient restored = new BridgeClient(saved);
+                PairingStore.Offer offer = relayReplacement(saved, bundled);
+                onUi(() -> {
+                    enrollment = saved;
+                    client = restored;
+                    if (offer != null) {
+                        pending = offer.enrollment;
+                        pendingAssetDigest = offer.digest;
+                        navigate(Screen.REPLACE_PAIRING);
+                    } else {
+                        resumePaired();
+                    }
+                });
+                return;
+            }
+            Enrollment restored = bundled == null ? saved : bundled.enrollment;
+            String restoredDigest = bundled == null ? null : bundled.digest;
             onUi(() -> {
                 navigate(Screen.PAIR);
                 if (restored != null) {
@@ -271,6 +270,68 @@ public final class MainActivity extends Activity {
                 navigate(Screen.PAIR);
             });
         }
+    }
+
+    private PairingStore.Offer readBundledPairing() throws Exception {
+        try (InputStream asset = getAssets().open("enrollment.txt")) {
+            String code = BridgeClient.readText(asset, 4096).trim();
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            String digest = Base64.encodeToString(
+                    sha.digest(code.getBytes(StandardCharsets.UTF_8)), Base64.NO_WRAP);
+            return store.hasImportedAsset(digest) ? null
+                    : new PairingStore.Offer(Enrollment.fromPairingCode(code), digest);
+        } catch (FileNotFoundException ignored) {
+            return null;
+        }
+    }
+
+    private PairingStore.Offer relayReplacement(Enrollment saved, PairingStore.Offer bundled) {
+        if (saved.relayKey != null) {
+            return null;
+        }
+        PairingStore.Offer staged = null;
+        try {
+            staged = store.loadReplacement();
+        } catch (Exception ignored) {
+            // A broken pending entry must not prevent using the current pairing.
+        }
+        PairingStore.Offer offer = bundled == null
+                || (staged != null && staged.digest.equals(bundled.digest)) ? staged : bundled;
+        if (offer != null && offer.enrollment.relayKey != null && !saved.endpoint.equals(offer.enrollment.endpoint)) {
+            return offer;
+        }
+        return null;
+    }
+
+    private void resumePaired() {
+        AlertScheduler.syncSchedule(this, true);
+        ensureNotificationPermission();
+        applyPendingLaunch();
+        refresh(false);
+    }
+
+    private void keepPairing() {
+        busy = true;
+        render(0);
+        String digest = pendingAssetDigest;
+        worker.execute(() -> {
+            try {
+                store.dismissReplacement(digest);
+                onUi(() -> {
+                    busy = false;
+                    pending = null;
+                    pendingAssetDigest = null;
+                    connectionError = "";
+                    resumePaired();
+                });
+            } catch (IOException error) {
+                onUi(() -> {
+                    busy = false;
+                    connectionError = "Couldn’t save this choice. Try again.";
+                    render(0);
+                });
+            }
+        });
     }
 
     private void pairFromInput() {
@@ -292,6 +353,7 @@ public final class MainActivity extends Activity {
         if (busy) {
             return;
         }
+        boolean replacing = screen == Screen.REPLACE_PAIRING;
         busy = true;
         connectionError = "";
         pending = requested;
@@ -301,26 +363,42 @@ public final class MainActivity extends Activity {
             try {
                 BridgeClient candidate = new BridgeClient(requested);
                 if (requested.bootstrap != null) {
-                    store.save(requested, assetDigest);
-                    candidate.exchangeBootstrap();
+                    if (replacing) {
+                        store.stageReplacement(requested, assetDigest);
+                    } else {
+                        store.save(requested, assetDigest);
+                    }
+                    try {
+                        candidate.exchangeBootstrap();
+                    } catch (BridgeClient.HttpError error) {
+                        if (!replacing || error.status != 401) {
+                            throw error;
+                        }
+                        // The bridge may have accepted this staged token before the code expired.
+                        candidate.state();
+                    }
                 } else {
                     candidate.state();
                 }
                 Enrollment paired = requested.complete();
+                BridgeClient connected = new BridgeClient(paired);
                 store.save(paired, assetDigest);
                 WatchSummary.clear(this);
-                BridgeClient connected = new BridgeClient(paired);
+                if (replacing) {
+                    AlertNotifier.disableApprovals(this);
+                    AlertNotifier.disableUsageAlerts(this);
+                }
                 onUi(() -> {
                     busy = false;
                     pending = null;
                     pendingAssetDigest = null;
                     pairingText = "";
+                    if (replacing) {
+                        clearConnectionView();
+                    }
                     enrollment = paired;
                     client = connected;
-                    AlertScheduler.syncSchedule(this, true);
-                    ensureNotificationPermission();
-                    applyPendingLaunch();
-                    refresh(false);
+                    resumePaired();
                 });
             } catch (Exception error) {
                 onUi(() -> {
@@ -349,22 +427,7 @@ public final class MainActivity extends Activity {
                     pending = null;
                     pendingAssetDigest = null;
                     pairingText = "";
-                    state = null;
-                    selected = null;
-                    pendingOpenApprovalId = null;
-                    pendingOpenRequest = null;
-                    pendingOpenLimits = false;
-                    selectedThread = null;
-                    selectedProvider = null;
-                    selectedModel = null;
-                    pendingMode = "";
-                    pendingOptionValue = "";
-                    pendingOptionLabel = "";
-                    connectionError = "";
-                    notice = "";
-                    homeScroll = 0;
-                    requestScroll = 0;
-                    threadScroll = 0;
+                    clearConnectionView();
                     navigate(Screen.PAIR);
                 });
             } catch (Exception error) {
@@ -377,8 +440,27 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void clearConnectionView() {
+        state = null;
+        selected = null;
+        pendingOpenApprovalId = null;
+        pendingOpenRequest = null;
+        pendingOpenLimits = false;
+        selectedThread = null;
+        selectedProvider = null;
+        selectedModel = null;
+        pendingMode = "";
+        pendingOptionValue = "";
+        pendingOptionLabel = "";
+        connectionError = "";
+        notice = "";
+        homeScroll = 0;
+        requestScroll = 0;
+        threadScroll = 0;
+    }
+
     private void refresh(boolean manual) {
-        if (!started || client == null || refreshing || busy) {
+        if (!started || client == null || refreshing || busy || screen == Screen.REPLACE_PAIRING) {
             return;
         }
         ui.removeCallbacks(poll);
@@ -740,7 +822,7 @@ public final class MainActivity extends Activity {
                 pendingOpenLimits = false;
                 pendingOpenApprovalId = id;
                 pendingOpenRequest = parseRequestExtra(intent.getStringExtra(AlertNotifier.EXTRA_APPROVAL_JSON));
-                if (warm && client != null && !busy) {
+                if (warm && client != null && !busy && screen != Screen.REPLACE_PAIRING) {
                     applyPendingLaunch();
                     if (started && !refreshing) {
                         refresh(false);
@@ -751,7 +833,7 @@ public final class MainActivity extends Activity {
             pendingOpenApprovalId = null;
             pendingOpenRequest = null;
             pendingOpenLimits = true;
-            if (warm && client != null && !busy) {
+            if (warm && client != null && !busy && screen != Screen.REPLACE_PAIRING) {
                 applyPendingLaunch();
                 if (started && !refreshing) {
                     refresh(false);
@@ -912,6 +994,9 @@ public final class MainActivity extends Activity {
             case PAIR:
                 showPairing(panel);
                 break;
+            case REPLACE_PAIRING:
+                showReplacePairing(panel);
+                break;
             case HOME:
                 showHome(panel);
                 break;
@@ -1002,6 +1087,22 @@ public final class MainActivity extends Activity {
         pairingInput.setMinHeight(dp(44));
         panel.addView(pairingInput, new LinearLayout.LayoutParams(-1, -2));
         button(panel, "Connect watch", CYAN, BACKGROUND, this::pairFromInput);
+    }
+
+    private void showReplacePairing(LinearLayout panel) {
+        heading(panel, "Switch to relay?");
+        if (busy) {
+            center(panel, "Updating pairing…", 13, MUTED);
+            return;
+        }
+        center(panel, pending.endpoint.getAuthority(), 12, MUTED);
+        center(panel, "Use T3 Code away from home.", 13, MUTED);
+        if (!connectionError.isEmpty()) {
+            center(panel, connectionError, 12, AMBER);
+        }
+        button(panel, connectionError.isEmpty() ? "Switch to relay" : "Retry relay",
+                CYAN, BACKGROUND, () -> connect(pending, pendingAssetDigest));
+        button(panel, "Keep current pairing", SURFACE, INK, this::keepPairing);
     }
 
     private void showHome(LinearLayout panel) {

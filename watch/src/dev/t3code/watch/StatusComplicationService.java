@@ -81,7 +81,8 @@ public final class StatusComplicationService extends ComplicationDataSourceServi
                 boolean hasW = summary.hasWeekly(now);
                 String prefix = summary.activeTitle.isEmpty() ? "" : summary.activeTitle + " · ";
                 if (hasS && hasW) {
-                    amount = prefix + summary.sessionPercent + "% ses · " + summary.weeklyPercent + "% wk";
+                    String longWindow = "Monthly".equalsIgnoreCase(summary.weeklyLabel) ? "mo" : "wk";
+                    amount = prefix + summary.sessionPercent + "% ses · " + summary.weeklyPercent + "% " + longWindow;
                 } else if (hasS) {
                     amount = prefix + summary.sessionPercent + "% " + summary.sessionLabel;
                 } else if (hasW) {

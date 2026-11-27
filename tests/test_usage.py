@@ -125,7 +125,7 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(quota_pressure(rows, "work", "claude-opus-5-5"), 92)
         self.assertEqual(len(windows_for_model(rows, "work", "composer-2.5")), 2)
 
-    def test_active_usage_summary_prefers_working_or_latest_run_and_filters_antigravity_to_gemini(self):
+    def test_active_usage_summary_prefers_working_or_latest_run_and_matches_model_pool(self):
         rows = [
             {"provider_id": "codex", "provider": "Codex", "driver": "codex",
              "window_id": "primary", "kind": "session", "label": "Session", "used_percent": 100, "status": "fresh"},
@@ -167,11 +167,19 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(summary["session"]["used_percent"], 4.2)
         self.assertEqual(summary["weekly"]["used_percent"], 23.5)
 
-        # Even if a thread uses a 3P model via Antigravity, Antigravity still surfaces Gemini meters only.
-        threads[1]["modelSelection"] = {"instanceId": "antigravity", "model": "claude-opus-4-6"}
-        filtered = active_usage_summary(rows, threads)
-        self.assertEqual(filtered["session"]["used_percent"], 4.2)
-        self.assertEqual(filtered["weekly"]["used_percent"], 23.5)
+        for model, family in (("claude-opus-4-6", "Claude"), ("gpt-oss-120b", "GPT")):
+            with self.subTest(model=model):
+                threads[1]["modelSelection"] = {"instanceId": "antigravity", "model": model}
+                filtered = active_usage_summary(rows, threads)
+                self.assertEqual(filtered["title"], f"Antigravity · {family}")
+                self.assertEqual(filtered["session"]["used_percent"], 99)
+                self.assertEqual(filtered["weekly"]["used_percent"], 98)
+
+        missing_pool = active_usage_summary(
+            [row for row in rows if not row["window_id"].startswith("3p-")], threads,
+        )
+        self.assertNotIn("session", missing_pool)
+        self.assertNotIn("weekly", missing_pool)
 
         # An actively running Codex thread takes precedence over an older idle Antigravity thread.
         threads[0]["activeRunId"] = "run-now"
@@ -188,6 +196,23 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(unavailable["provider_id"], "claudeAgent")
         self.assertNotIn("session", unavailable)
         self.assertNotIn("weekly", unavailable)
+
+    def test_active_usage_summary_preserves_monthly_label_and_prefers_fresh_window(self):
+        threads = [{"modelSelection": {"instanceId": "work", "model": "claude-sonnet-4-6"}}]
+        session = {"provider_id": "work", "window_id": "session", "kind": "session", "used_percent": 40,
+                   "status": "fresh"}
+        monthly = {"provider_id": "work", "window_id": "month", "kind": "monthly", "used_percent": 60,
+                   "status": "fresh"}
+        weekly = {"provider_id": "work", "window_id": "week", "kind": "weekly", "used_percent": 30,
+                  "status": "fresh"}
+        summary = active_usage_summary([session, monthly], threads)
+        self.assertEqual(summary["session"]["label"], "Session")
+        self.assertEqual(summary["weekly"]["label"], "Monthly")
+        self.assertEqual(summary["weekly"]["used_percent"], 60)
+        summary = active_usage_summary([monthly, weekly], threads)
+        self.assertEqual(summary["weekly"]["label"], "Weekly")
+        summary = active_usage_summary([monthly, {**weekly, "status": "stale"}], threads)
+        self.assertEqual(summary["weekly"]["label"], "Monthly")
 
     def test_agy_wait_and_transient_failure_preserves_prior_limits(self):
         with tempfile.TemporaryDirectory() as directory:

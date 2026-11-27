@@ -124,8 +124,10 @@ final class WatchSummary {
                 || !old.activeTitle.equals(updated.activeTitle)
                 || old.sessionPercent != updated.sessionPercent
                 || old.sessionResetAt != updated.sessionResetAt
+                || !old.sessionLabel.equals(updated.sessionLabel)
                 || old.weeklyPercent != updated.weeklyPercent
                 || old.weeklyResetAt != updated.weeklyResetAt
+                || !old.weeklyLabel.equals(updated.weeklyLabel)
                 || !old.isRecent(updated.checkedAt)) {
             notifySurfaces(context, false);
         }

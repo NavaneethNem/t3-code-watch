@@ -118,6 +118,8 @@ What this does automatically:
 
 **Upgrading later without re-pairing:** `./watch/build.sh` writes [`watch/build/t3-code-watch.apk`](watch/build/t3-code-watch.apk) signed with the same persistent local key (`~/.local/state/t3-watch-bridge/signing/watch.p12`). Installing with `adb install -r watch/build/t3-code-watch.apk` preserves your pairing.
 
+**Moving an existing LAN pairing to the relay:** Enable the relay, rerun `./scripts/install-watch.sh WATCH_IP:CONNECTION_PORT` without the optional LAN address, and open the app within 15 minutes. Tap **Switch to relay** to connect. The app keeps the current pairing until the relay accepts the new one. Tap **Keep current pairing** to dismiss that offer.
+
 **Manual pairing URI:** Run `t3-watchctl pair` (or `t3-watchctl pair --lan`) to print a `t3watch://pair?...` URI and paste it manually on the watch pairing screen.
 
 ---
@@ -140,7 +142,7 @@ Tap **Threads** on the home screen (opens directly if only one active thread exi
 - **Permissions:** Switch **Supervised**, **Auto-accept edits**, or **Full access** with two-step confirmation (`thread.runtime-mode.set`).
 
 ### Tile & watch-face complication
-- **Tile carousel:** Long-press any tile → **Add tile (`+`)** → **T3 Code Status**. Displays active-model Session and Weekly percentages side by side, pending approval count, last-checked time, and an **Open app** shortcut.
+- **Tile carousel:** Long-press any tile → **Add tile (`+`)** → **T3 Code Status**. Displays the active model's quota pool, including Session and Weekly or Monthly percentages when available, the pending approval count, the last-checked time, and an **Open app** shortcut.
 - **Watch face:** Long-press your watch face → **Customize / Edit** → pick a `SHORT_TEXT` or `LONG_TEXT` complication slot → **T3 Code Watch → T3 Code Status**.
 
 ### Antigravity / Gemini quota reading

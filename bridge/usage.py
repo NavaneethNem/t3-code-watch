@@ -222,11 +222,16 @@ def _rows(provider, now, max_age, offline):
     return rows
 
 
+def _antigravity_model_family(model):
+    model = model.lower()
+    return "gemini" if model == "antigravity-default" else model.partition("-")[0]
+
+
 def windows_for_model(windows, provider_id, model):
     """Return the reported windows that could constrain this T3 model."""
     rows = [row for row in windows if row.get("provider_id") == provider_id and "used_percent" in row]
     model = model.lower()
-    family = "gemini" if model == "antigravity-default" else model.partition("-")[0]
+    family = _antigravity_model_family(model)
 
     def applies(row):
         explicit_model = row.get("model")
@@ -345,9 +350,11 @@ def _select_active_thread(threads):
     return {"provider_id": provider_id, "model": model, "working": working}
 
 
-def _active_title(provider_name, driver, provider_id):
+def _active_title(provider_name, driver, provider_id, model):
     if driver == "antigravity":
-        return "Antigravity · Gemini"
+        family = {"gemini": "Gemini", "claude": "Claude", "gpt": "GPT"}.get(_antigravity_model_family(model))
+        if family:
+            return f"{provider_name} · {family}"
     if driver == "codex":
         return "Codex"
     return provider_name or provider_id
@@ -357,11 +364,11 @@ def _pick_window(rows, kinds):
     matching = [row for row in rows if row.get("kind") in kinds and "used_percent" in row]
     if not matching:
         return None
-    fresh = [row for row in matching if row.get("status") == "fresh"]
-    pool = fresh or matching
-    chosen = max(pool, key=lambda row: row["used_percent"])
+    chosen = max(matching, key=lambda row: (
+        row.get("status") == "fresh", -kinds.index(row["kind"]), row["used_percent"],
+    ))
     entry = {
-        "label": "Session" if chosen.get("kind") == "session" else "Weekly",
+        "label": chosen["kind"].capitalize(),
         "used_percent": chosen["used_percent"],
         "status": chosen["status"],
     }
@@ -373,7 +380,7 @@ def _pick_window(rows, kinds):
 
 
 def active_usage_summary(rows, threads):
-    """Return session and weekly limits for the working or most recently used model."""
+    """Return quota windows for the working or most recently used model."""
     selected = _select_active_thread(threads)
     if selected is None:
         return None
@@ -383,32 +390,22 @@ def active_usage_summary(rows, threads):
     driver = (provider_rows[0].get("driver") if provider_rows else None) or provider_id
     provider_name = (provider_rows[0].get("provider") if provider_rows else None) or provider_id
 
-    if driver == "antigravity":
-        gemini_model = (
-            model if (model.lower().startswith("gemini") or model.lower() == "antigravity-default")
-            else "gemini-4-hydrogen"
-        )
-        applicable = [
-            row for row in windows_for_model(rows, provider_id, gemini_model)
-            if not row.get("window_id", "").startswith("3p-")
-        ]
-    else:
-        applicable = windows_for_model(rows, provider_id, model)
-
+    applicable = windows_for_model(rows, provider_id, model)
     session = _pick_window(applicable, ("session",))
-    weekly = _pick_window(applicable, ("weekly",)) or _pick_window(applicable, ("monthly",))
+    long_window = _pick_window(applicable, ("weekly", "monthly"))
     result = {
         "provider_id": provider_id,
         "provider": provider_name,
         "driver": driver,
         "model": model,
-        "title": _active_title(provider_name, driver, provider_id),
+        "title": _active_title(provider_name, driver, provider_id, model),
         "working": selected["working"],
     }
     if session is not None:
         result["session"] = session
-    if weekly is not None:
-        result["weekly"] = weekly
+    if long_window is not None:
+        # Keep the existing wire key for older watches. The label identifies the actual period.
+        result["weekly"] = long_window
     return result
 
 
@@ -498,7 +495,7 @@ class Usage:
         return rows or [{"provider": "T3 Code", "label": "Limits unavailable", "status": "unavailable"}]
 
     def active_usage(self, rows):
-        """Resolve session and weekly limits for the working or most recently used model."""
+        """Resolve quota windows for the working or most recently used model."""
         if self._get is None:
             return None
         try:
