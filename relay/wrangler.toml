@@ -1,0 +1,16 @@
+name = "t3-watch-relay"
+main = "worker.mjs"
+compatibility_date = "2026-10-01"
+workers_dev = true
+preview_urls = false
+
+[[durable_objects.bindings]]
+name = "WATCH_RELAY"
+class_name = "WatchRelay"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WatchRelay"]
+
+[observability]
+enabled = false

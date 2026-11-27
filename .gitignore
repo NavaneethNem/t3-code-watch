@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Android / Gradle
+.gradle/
+watch/.gradle/
+watch/build/
+watch/local.properties
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+
+# Cloudflare Wrangler / local env & bridge state
+.wrangler/
+relay/.wrangler/
+node_modules/
+.dev.vars
+.env
+.env.*
+bindings.json
+enrollment.txt
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.crt
+
+# Editor / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/

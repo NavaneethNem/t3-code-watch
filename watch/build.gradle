@@ -1,0 +1,44 @@
+plugins {
+    id "com.android.application" version "9.3.2"
+}
+
+def stagedBuild = providers.environmentVariable("T3_WATCH_BUILD_DIR")
+if (stagedBuild.isPresent()) {
+    layout.buildDirectory.set(file(stagedBuild.get()))
+}
+
+android {
+    namespace = "dev.t3code.watch"
+    compileSdk = 35
+    buildToolsVersion = providers.environmentVariable("T3_ANDROID_BUILD_TOOLS").getOrElse("36.0.0")
+
+    defaultConfig {
+        applicationId = "dev.t3code.watch"
+        minSdk = 30
+        targetSdk = 35
+        versionCode = 3
+        versionName = "1.2.0"
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile "AndroidManifest.xml"
+            java.srcDirs = ["src"]
+            res.srcDirs = ["res"]
+            assets.srcDirs = providers.environmentVariable("T3_WATCH_ASSET_DIR")
+                    .filter { !it.isEmpty() }.map { [it] }.getOrElse([])
+        }
+    }
+}
+
+dependencies {
+    implementation "androidx.concurrent:concurrent-futures:1.3.0"
+    implementation "androidx.wear.tiles:tiles:1.6.2"
+    implementation "androidx.wear.protolayout:protolayout:1.4.2"
+    implementation "androidx.wear.watchface:watchface-complications-data-source:1.3.0"
+}

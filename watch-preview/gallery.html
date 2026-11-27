@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>T3 Code Watch Screens</title>
+<style>
+  body { margin: 0; color: var(--foreground); font: 14px/1.45 var(--font-sans, system-ui); }
+  main { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  figure {
+    min-width: 0;
+    margin: 0;
+    padding: 16px;
+    text-align: center;
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 12px);
+    background: var(--card);
+  }
+  img { display: block; width: 100%; max-width: 248px; aspect-ratio: 1; margin: 0 auto 8px; border-radius: 50%; }
+  figcaption { font-weight: 600; }
+  @media (max-width: 460px) { main { grid-template-columns: 1fr; } }
+</style>
+<main aria-label="T3 Code Watch emulator screenshots">
+  <figure><img src="home.png" alt="T3 Code Watch home showing one command waiting to be reviewed"><figcaption>Connected home</figcaption></figure>
+  <figure><img src="usage.png" alt="Codex session and weekly usage percentages and reset times"><figcaption>Usage and reset times</figcaption></figure>
+  <figure><img src="review.png" alt="The watch displays the exact npm test command and the session workspace"><figcaption>Review the command</figcaption></figure>
+  <figure><img src="confirm.png" alt="Separate approval confirmation with Confirm approval and Cancel buttons"><figcaption>Confirm once</figcaption></figure>
+</main>
+</html>

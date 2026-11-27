@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "t3-code-watch"
+version = "1.2.0"
+description = "Standalone Wear OS companion, local HTTPS bridge, and zero-knowledge relay for T3 Code"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9.5,<4",
+    "cryptography>=42,<52",
+]
+
+[project.scripts]
+t3-watchctl = "bridge.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["bridge*"]
