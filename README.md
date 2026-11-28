@@ -1,207 +1,174 @@
-# T3 Code Watch
+# T3 Code Watch — Open-source Wear OS smartwatch app for T3 Code
 
-A standalone Wear OS companion app, Linux host bridge, and zero-knowledge Cloudflare Worker relay for [T3 Code](https://github.com/pingdotgg/t3code). Read thread messages, monitor live model quota limits, review and approve shell commands, receive local wrist alerts, and manage thread models and permissions over Wi-Fi or LTE.
+T3 Code Watch is an open-source Wear OS client for [T3 Code](https://github.com/pingdotgg/t3code). The smartwatch app lets you review shell command approvals, read agent replies, and check model usage limits from your wrist. A local HTTPS bridge connects to T3 Code on your Linux computer. An optional zero-knowledge relay carries end-to-end encrypted requests over Wi-Fi or LTE when your watch is away from the computer's network.
 
-<p align="center">
-  <img src="watch-preview/home.png" width="170" alt="Connected home screen showing pending approval">
-  <img src="watch-preview/usage.png" width="170" alt="Codex session and weekly usage limits">
-  <img src="watch-preview/review.png" width="170" alt="Exact command and workspace inspection">
-  <img src="watch-preview/confirm.png" width="170" alt="Two-step command approval confirmation">
-</p>
+[GitHub Pages](https://navaneethnem.github.io/t3-code-watch/) · [Releases](https://github.com/NavaneethNem/t3-code-watch/releases) · [Installation](#installation--setup) · [Watch pairing](#pairing-your-wear-os-watch)
 
 ## Features
 
-- **Remote command approvals:** Review pending `command` requests (`kind=command`, `status=pending`, `live`) showing the exact sanitized command text (control characters visibly escaped) and session workspace `cwd`, with mandatory two-step **Approve once** / **Deny command** confirmation and `409` stale-request protection.
-- **Local Wear OS notifications (no Firebase required):** Receive high-importance wrist alerts whenever the Tile, watch-face complication, open app, or 15-minute `JobScheduler` background sync sees a new pending command approval or a provider quota window newly crossing **90% used** (deduplicated per reset cycle; auto-cancels cleared approvals; tapping opens **Review command** directly).
-- **Live quota dashboard, Tile & Complication:** Track Session, 5-hour, and Weekly usage percentages and reset times across active providers (including Codex and zero-turn read-only Antigravity `/usage` probing), plus a dedicated **T3 Code Status** Tile and `SHORT_TEXT` / `LONG_TEXT` watch-face complication.
-- **Thread chat:** Read recent user and agent messages from active and recently settled threads. The chat opens at the newest message and refreshes while you read.
-- **Thread management from your wrist:** Inspect active threads (`Working`, model, thinking level, permission mode), switch **Supervised / Auto-accept edits / Full access** (`thread.runtime-mode.set`), and switch **Provider → Model → Thinking level** (`provider.switch`) for the next turn.
-- **Zero-knowledge remote relay:** Connect over watch Wi-Fi or LTE through a private Cloudflare Worker Durable Object (`t3-watch-relay`) using ephemeral `AES-256-GCM` keys wrapped in `RSA-OAEP-3072` — zero open inbound router ports, VPNs, or plaintext exposure on Cloudflare. Also supports direct pinned-TLS pairing on a local LAN or Tailscale IP.
+- **Remote shell command approvals.** Review the command, thread and working directory before approving it once or denying it. The watch asks for confirmation, and the bridge checks that the same request is still pending in T3 Code.
+- **Read recent agent replies.** Open **Threads → a thread → Messages** to read up to 16 recent user and agent messages. The view refreshes about every 12 seconds while open. Tap a long bubble to expand it. The bridge limits each message to 2,400 characters. Open T3 Code for the full history.
+- **Model usage limits.** See percentages and reset times for available provider windows, including session, weekly or monthly allowances. Fresh, stale and unavailable readings are marked on the watch.
+- **Thread controls.** Use **Model & thinking** to select an available provider, model and thinking level for the next turn. Use **Permissions** to confirm a change to **Supervised**, **Auto-accept edits**, or **Full access**.
+- **Wear OS Tile and watch face complication.** Add **T3 Code Status** for the active model's quota and pending approval count. The complication supports short- and long-text slots.
+- **On-watch alerts.** Enable **Approvals** and **90% limits** in **Settings → Alerts**. The watch creates notifications from refreshes in the app, Tile, complication and scheduled background checks. Android can defer background checks during Doze. Approval notifications hide command details on the lock screen and open the review screen when tapped.
+
+[Reference watch screens](watch-preview/gallery.html)
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    Watch["Wear OS App, Tile & Complication\n(Android API 30+, E2EE + Android Keystore)"]
-    Relay["Cloudflare Worker Relay\n(Durable Object WebSocket /host <-> POST /v1/rpc)"]
-    Bridge["t3-watch-bridge (Python 3.11+)\nLocal TLS Server + T3 Client"]
-    T3["T3 Code Host Server\n(127.0.0.1 API / WebSocket RPC)"]
-
-    Watch -->|"HTTPS POST /v1/rpc\nRSA-OAEP-3072 + AES-256-GCM"| Relay
-    Relay <-->|"Outbound WSS /host\nCiphertext only"| Bridge
-    Watch -.->|"Optional direct LAN\nPinned self-signed TLS :38463"| Bridge
-    Bridge <-->|"Scoped local token\norchestration:read / operate"| T3
-```
-
-## Project Layout
-
-| Path | Purpose |
+| Component | Role |
 | --- | --- |
-| [`bridge/`](bridge/) | Python host service (`t3-watchctl`), T3 client, approvals, thread/model control, usage collector, and relay client |
-| [`watch/`](watch/) | Standalone Wear OS Java app (`MainActivity`, `StatusTileService`, `StatusComplicationService`, `AlertNotifier`, `AlertSyncJobService`, `RelayTransport`) |
-| [`relay/`](relay/) | Cloudflare Worker + Durable Object (`worker.mjs`, `wrangler.toml`) forwarding opaque encrypted RPC packets |
-| [`scripts/`](scripts/) | Setup automation (`install-host.sh`, `enable-remote.sh`, `install-watch.sh`) |
-| [`tests/`](tests/) | Unit tests covering approvals, credentials, relay cryptography & Java interop, permissions, model switching, and usage filtering |
-| [`watch-preview/`](watch-preview/) | Reference Wear OS screenshots and preview gallery (`gallery.html`) |
+| [Wear OS app](watch/) | Standalone Java app with a Tile and complication. It uses a device token stored with Android Keystore protection. |
+| [Linux HTTPS bridge](bridge/) | Python service that reads local T3 Code state and submits explicit approval, model and permission changes. It discovers the T3 Code port from `${T3CODE_HOME:-$HOME/.t3}/userdata/server-runtime.json` and uses loopback HTTP and WebSocket orchestration v2. The host's scoped T3 credential stays on the host. |
+| [Cloudflare Worker relay](relay/) | Optional Worker and Durable Object. The bridge opens an outbound WebSocket to `/host`. The watch sends encrypted packets over HTTPS to `POST /v1/rpc`. Cloudflare forwards the ciphertext between them. |
+
+### Direct Wi-Fi and remote Wi-Fi or LTE
+
+- **Direct:** The watch connects to the bridge over pinned HTTPS on TCP `38463` by default. The bridge accepts IPv4 loopback, RFC 1918 and CGNAT source addresses. Use a reachable host IPv4 address for LAN or Tailscale pairing.
+- **Remote:** The relay origin uses public HTTPS on port `443`. The bridge connects outbound, so remote access needs no inbound router port forwarding. Watch requests and bridge replies use AES-256-GCM with per-request key material wrapped by the bridge's RSA-3072 public key using RSA-OAEP. The Worker authenticates the watch and host with separate relay secrets and can see connection metadata. It forwards encrypted command, quota and message contents.
+- **Local credentials:** The bridge automatically requests `orchestration:read` and `orchestration:operate` from the local `t3` CLI. Pairing codes are single-use and expire after 15 minutes. Paired watch tokens expire after 365 days and can be revoked sooner. The bridge stores watch token hashes in its private state directory.
 
 ## Prerequisites
 
-### Host machine (Linux)
-- **T3 Code** running locally (tested on `v0.1.9`, providing `t3 auth session issue`)
-- **Python 3.11+** (`pip` / `venv` fallback if system packages aren't installed)
-- **OpenSSL** & a **systemd `--user`** session
-- For remote LTE/off-LAN access: a free **Cloudflare** account with [`wrangler`](https://developers.cloudflare.com/workers/wrangler/) signed in (`wrangler login`)
+- **Linux host:** T3 Code running locally, with a `t3` CLI that supports `t3 auth session issue`. The bridge uses `t3` on the service's `PATH` or `~/.t3/bin/t3`. Install Python 3.11 or later, with `venv` and `pip` if the system Python lacks `aiohttp` or `cryptography`. The installer needs a running systemd user session.
+- **Watch:** A Wear OS smartwatch with Android API 30 or later, such as Galaxy Watch 6. Use Android SDK Platform-Tools for ADB. Wireless ADB availability and menus vary by watch and OS version.
+- **Building from source:** Android SDK Platform 35, Build Tools 36.0.0, JDK 17 or 21, OpenSSL, and `flock`. Use the checked-in Gradle wrapper. Put a JDK on `PATH` for `javac` and `keytool`. Android SDK Command-line Tools provide `sdkmanager`; you can also install the SDK packages from Android Studio.
+- **Optional remote access:** A Cloudflare account with Workers, Durable Objects, a `workers.dev` subdomain, and an authenticated [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/).
 
-### Building the Wear OS APK
-- **Android SDK Platform 35** (`platforms;android-35`) & **Build Tools 36.0.0** (`build-tools;36.0.0`)
-- **JDK 17 or 21** recommended (JDK 17–25 supported; Gradle 9.5 does not run on JDK 26+, so set `T3_WATCH_JAVA_HOME` if your default `javac` is newer)
-- **Wear OS 3+ watch** (`minSdk 30`, e.g., Samsung Galaxy Watch 4/5/6/7/Ultra) with Wireless debugging enabled
+## Installation & Setup
 
----
-
-## Quick Start Setup
-
-### 1. Install the host bridge service
-
-Clone this repository and install the bridge CLI (`~/.local/bin/t3-watchctl`) and `systemd --user` service (`t3-watch-bridge.service`):
+### 1. Install the bridge
 
 ```sh
 git clone https://github.com/NavaneethNem/t3-code-watch.git
 cd t3-code-watch
 ./scripts/install-host.sh
+~/.local/bin/t3-watchctl doctor
 ```
 
-Before a remote relay is configured, the local HTTPS bridge defaults to binding `0.0.0.0:38463` using a generated self-signed TLS certificate stored privately under `~/.local/state/t3-watch-bridge/`. Once a remote relay is configured, it defaults to `127.0.0.1:38463` (loopback-only) unless `--lan` or `--bind` is passed.
+The installer writes `~/.local/bin/t3-watchctl`, installs the bridge under `${XDG_DATA_HOME:-$HOME/.local/share}/t3-watch-bridge`, and starts `t3-watch-bridge.service` as a systemd user service. State lives under `${XDG_STATE_HOME:-$HOME/.local/state}/t3-watch-bridge`. Set `T3CODE_HOME` before running the installer if T3 Code uses a custom home directory.
 
-*(Optional)* You can also install the Python package locally in a virtual environment with `pip install -e .`.
+A new LAN-only setup binds to `0.0.0.0:38463`. Configuring the relay changes an implicit LAN bind to `127.0.0.1:38463`. Use `./scripts/install-host.sh --lan` to explicitly keep LAN access alongside the relay, or `--bind HOST_IPV4` to select a specific interface. Use `--port PORT` to choose a TCP port from 1024 through 65535. These options configure the bridge listener.
 
-### 2. Enable remote Cloudflare relay *(recommended for Wi-Fi + LTE)*
+### 2. Choose LAN access or deploy the optional relay
 
-Deploy [`relay/worker.mjs`](relay/worker.mjs) to your own Cloudflare Workers account and configure the bridge's outbound WebSocket tunnel:
+For LAN access, keep the watch and computer on a network that lets them reach each other. When pairing, supply the computer's reachable IP and the bridge port. To save a default advertised endpoint, run `./scripts/install-host.sh --endpoint https://HOST_IPV4:38463` with your own host address. The endpoint setting changes what the watch connects to, independently of the listen address.
+
+For remote access, run the following from the checkout on your Linux host.
 
 ```sh
-wrangler login          # once, if not already signed in
+wrangler login
 ./scripts/enable-remote.sh
+~/.local/bin/t3-watchctl doctor
 ```
 
-What this does automatically:
-1. Generates an `RSA-3072` keypair and separate 256-bit relay access tokens under `~/.local/state/t3-watch-bridge/` (`0700` permissions).
-2. Deploys the Worker with Wrangler (`--secrets-file` bindings for `WATCH_HOST_ACCESS` and `WATCH_CLIENT_ACCESS`).
-3. Saves the deployed `https://t3-watch-relay.<subdomain>.workers.dev` URL into `relay.json`, switches an implicit `0.0.0.0` bridge listener to `127.0.0.1` (relay-only), and restarts `t3-watch-bridge.service`.
+The script installs or updates the bridge, creates or reuses the relay credentials, deploys the `t3-watch-relay` Worker with `WATCH_HOST_ACCESS` and `WATCH_CLIENT_ACCESS`, saves the returned `https://t3-watch-relay.<subdomain>.workers.dev` origin, and restarts the bridge. Set `WRANGLER` to the executable's full path if it is outside `PATH`. Once configured, new watch pairings use the relay by default.
 
-*(Need direct LAN / Tailscale access alongside the relay?)* Run `t3-watchctl init --lan` (or pass `--bind IP`), restart `t3-watch-bridge.service`, and pair with `t3-watchctl pair --lan`. *(Prefer LAN / Tailscale only?)* Skip `enable-remote.sh` and pass `--endpoint https://YOUR_HOST_IP:38463` during watch installation or `t3-watchctl init`.
+### 3. Prepare an APK
 
-### 3. Pair & install onto your Wear OS watch
+Use `t3-code-watch.apk` from [GitHub Releases](https://github.com/NavaneethNem/t3-code-watch/releases) if available. It uses the manual pairing flow below. For the automatic pairing flow, build from source with the installer.
 
-1. Enable Developer options on your watch (**Settings → About watch → Software information**, tap **Software version** repeatedly).
-2. Open **Developer options → Wireless debugging**, connect the watch to the same Wi-Fi network as your host, tap **Pair new device**, and pair/connect ADB:
-
-   ```sh
-   adb pair WATCH_IP:PAIRING_PORT
-   adb connect WATCH_IP:CONNECTION_PORT
-   ```
-
-3. Build an enrolled APK (embeds a single-use 15-minute pairing code into assets inside a temporary build dir) and install it:
-
-   ```sh
-   # If your default system JDK is 26+, point Gradle at JDK 17 or 21:
-   export T3_WATCH_JAVA_HOME=/path/to/jdk-21
-
-   ./scripts/install-watch.sh WATCH_IP:CONNECTION_PORT
-   ```
-
-   *(For direct private-LAN pairing instead of the remote relay, pass `https://HOST_LAN_IP:38463` as the second argument.)*
-
-4. Open **T3 Code Watch** on your watch within **15 minutes**:
-   - The app automatically exchanges the single-use bootstrap token for a persistent device credential stored encrypted via **Android Keystore**.
-   - Tap **Allow** on the notification prompt so local approval and 90% usage alerts can buzz on your wrist.
-   - Once **● Connected** appears, you can disable Wireless debugging on the watch.
-
-**Upgrading later without re-pairing:** `./watch/build.sh` writes [`watch/build/t3-code-watch.apk`](watch/build/t3-code-watch.apk) signed with the same persistent local key (`~/.local/state/t3-watch-bridge/signing/watch.p12`). Installing with `adb install -r watch/build/t3-code-watch.apk` preserves your pairing.
-
-**Moving an existing LAN pairing to the relay:** Enable the relay, rerun `./scripts/install-watch.sh WATCH_IP:CONNECTION_PORT` without the optional LAN address, and open the app within 15 minutes. Tap **Switch to relay** to connect. The app keeps the current pairing until the relay accepts the new one. Tap **Keep current pairing** to dismiss that offer.
-
-**Manual pairing URI:** Run `t3-watchctl pair` (or `t3-watchctl pair --lan`) to print a `t3watch://pair?...` URI and paste it manually on the watch pairing screen. Add `--read-only` to pair a least-privilege watch that can inspect quotas, approvals, and threads without approving commands or modifying threads.
-
----
-
-## Using the Watch
-
-### Watch alerts (approvals & 90% usage)
-Alerts are generated **100% locally on the watch** (zero Firebase or external push provider setup) whenever a state refresh runs—via **Main App** polling (every `12s` while open), **Tile** refreshes (`1m` freshness), **watch-face complication** refreshes (`UPDATE_PERIOD_SECONDS = 300`), or the persisted `15m` **`JobScheduler`** background sync (`BootReceiver` re-arms across reboots):
-
-- **Command approvals (`approvals` channel):** Alerts once when a new `pending` command appears, shows thread + exact command + `cwd` when unlocked while redacting details on the lock screen (`VISIBILITY_PRIVATE`), auto-expires after **15 minutes**, auto-cancels if handled on desktop, and taps directly into **Review command** with two-step confirmation intact.
-- **90% usage limits (`usage_limits` channel):** Establishes a quiet baseline on initial sync, then alerts **once per reset cycle** whenever any fresh provider quota window crosses `>= 90%` (re-arming after usage drops below `85%` or the reset window advances).
-- Toggle **Approvals · On/Off** and **90% limits · On/Off** or review permission status in **Settings → Alerts**. *(Note: during prolonged watch screen-off deep Doze, Wear OS can defer background Tile and JobScheduler wakeups until the next maintenance window.)*
-
-### Command approvals
-Open **Command approvals** to inspect pending shell requests (`kind=command`, `status=pending`, `live`). Control characters in commands and paths are escaped visibly before you confirm **Approve once** or **Deny command** on a separate confirmation screen. Non-command prompts and entries without verifiable command text cannot be approved from the watch.
-
-### Thread messages
-
-Open **Threads**, choose an active or recently settled thread, and tap **Messages**. The chat shows up to 16 recent user and agent messages and refreshes about every 12 seconds while open. Tap a long bubble to expand it. Older history and the full text of long replies are available in T3 Code.
-
-Messages require a standard watch pairing. For an existing installation, update both the host bridge and the watch APK. The existing relay can carry messages without a Worker update.
-
-### Threads, permissions, models & thinking level
-Tap **Threads** on the home screen (opens directly if only one thread is listed) to switch:
-- **Model & thinking:** Drill down **Provider → Model → Thinking level** and confirm to dispatch `provider.switch` for the next turn.
-- **Permissions:** Switch **Supervised**, **Auto-accept edits**, or **Full access** with two-step confirmation (`thread.runtime-mode.set`).
-
-### Tile & watch-face complication
-- **Tile carousel:** Long-press any tile → **Add tile (`+`)** → **T3 Code Status**. Displays the active model's quota pool, including Session and Weekly or Monthly percentages when available, the pending approval count, the last-checked time, and an **Open app** shortcut.
-- **Watch face:** Long-press your watch face → **Customize / Edit** → pick a `SHORT_TEXT` or `LONG_TEXT` complication slot → **T3 Code Watch → T3 Code Status**.
-
-### Antigravity / Gemini quota reading
-When Antigravity (`agy`) is installed and signed in with personal OAuth in its default instance scope, the bridge reads quotas via T3 Code's official zero-turn read-only CLI command (`agy -p /usage --output-format json`) without starting a conversation or incurring turns.
-
----
-
-## CLI Reference (`t3-watchctl`)
-
-| Command | Description |
-| --- | --- |
-| `t3-watchctl init [--bind IP] [--port PORT] [--endpoint URL] [--lan] [--renew]` | Initialize or update local TLS and network settings. Defaults bind to `127.0.0.1` when remote relay is configured (or `0.0.0.0` without a relay) unless `--lan` (`0.0.0.0`) or `--bind IP` is passed (`--lan` cannot be combined with `--bind 127.0.0.1`). `--renew` re-signs a fresh 730-day LAN TLS certificate while keeping the existing private key and SPKI `public_key_pin`. |
-| `t3-watchctl serve` | Run the pinned HTTPS bridge (and outbound relay client when configured) |
-| `t3-watchctl pair [--label NAME] [--lan] [--endpoint URL] [--read-only]` | Issue a single-use, 15-minute `t3watch://pair?...` URI (default label `Galaxy Watch 6`). Uses the configured remote relay unless `--lan` or `--endpoint` is passed; `--read-only` pairs a least-privilege quota/status watch (`ro`) that cannot approve commands or edit threads. |
-| `t3-watchctl devices` | List paired watches with device IDs (`32`-char hex), labels, access level (`rw`/`ro`), and `CREATED`, `LAST_SEEN`, and `EXPIRES` UTC timestamps |
-| `t3-watchctl revoke ID_OR_LABEL` | Revoke paired device credentials (and any pending enrollments for a label) by 32-character hex device ID or watch label |
-| `t3-watchctl relay {prepare FILE\|set-url URL}` | Prepare Worker secrets (`WATCH_HOST_ACCESS`, `WATCH_CLIENT_ACCESS`) in `FILE` or save the deployed Cloudflare relay origin (defaulting an implicit `0.0.0.0` bind to `127.0.0.1`) |
-| `t3-watchctl doctor` | Check T3 Code connection (threads & providers), active limits / live quota snapshots, LAN TLS certificate days remaining (warning under 30 days or when expired), bind/endpoint status, and remote relay reachability when configured |
-
-## Security & Privacy Model
-
-- **Credential isolation, 1-year expiry & `--read-only` scope:** Watch tokens are generated on-device (`256-bit` random), encrypted on the watch with **Android Keystore**, and stored on the host solely as `SHA-256` digests in `~/.local/state/t3-watch-bridge/devices.sqlite` (`0600`). Paired credentials expire after **1 year (`365` days)** by default (tracked in `t3-watchctl devices` and revocable early via `t3-watchctl revoke ID_OR_LABEL`). Optional `--read-only` (`ro`) pairings can read `GET /v1/state`. Conversation reads and changes require a standard pairing. The host's scoped T3 token (`orchestration:read`, `orchestration:operate`) never leaves the host.
-- **Conversation data:** The chat endpoint reads the selected thread on demand. It returns bounded user and agent message text through the same pinned TLS or end-to-end encrypted relay connection. The watch holds the messages in memory while the chat is open.
-- **Zero-knowledge relay & `POST` replay protection:** [`relay/worker.mjs`](relay/worker.mjs) enforces separate constant-time bearer tokens (`crypto.subtle.timingSafeEqual`) for host and watch callers—`WATCH_HOST_ACCESS` on the bridge's `GET /host` WebSocket and `WATCH_CLIENT_ACCESS` (delivered during pairing as `relay_access`) on watch `POST /v1/rpc` requests, returning `404` otherwise—and forwards opaque encrypted packets. Inner payloads use ephemeral `AES-256-GCM` keys wrapped in the host's `RSA-OAEP-3072` public key with separate domain-separation AADs (`t3-watch-relay:v1:request` / `t3-watch-relay:v1:response`), a `±120s` clock-skew guard, and per-UUID `POST` replay protection (`409` `relay_replay`) across the `240s` acceptance window.
-- **SPKI `public_key_pin` LAN pinning & key-preserving renewal:** Direct LAN/Tailscale connections pin the `SHA-256` SubjectPublicKeyInfo hash (`public_key_pin`) of the bridge's ECDSA P-256 keypair (legacy `fingerprint` pairings auto-upgrade after a verified sync). Running `t3-watchctl init --renew` re-signs a new 730-day certificate using the existing `bridge.key` so existing watch pins remain valid without re-pairing.
-- **Least-privilege surface & systemd sandboxing:** The bridge exposes `/v1/pair`, `/v1/state`, `/v1/approvals/decision`, `/v1/threads/messages/<id>`, `/v1/threads/permissions`, and `/v1/threads/model`. Local HTTPS accepts only loopback and RFC 1918 / CGNAT IPv4 ranges and defaults to binding `127.0.0.1` once remote relay is configured unless you pass `--lan` or `--bind`. `t3-watch-bridge.service` runs under `systemd --user` sandboxing (`UMask=0077`, `NoNewPrivileges=true`, `PrivateTmp=true`, `ProtectSystem=strict`, `ReadWritePaths` scoped to bridge state and `$T3CODE_HOME/userdata`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`, `LockPersonality=true`).
-- **Lock-screen redacted & auto-expiring alerts:** Approval notifications set `VISIBILITY_PRIVATE` with a redacted lock-screen summary (`"T3 Code"` / `"Command approval waiting"`) so commands and paths stay hidden until unlocked, and auto-expire after **15 minutes** (or auto-cancel when handled on desktop).
-
-## Development & Testing
-
-Run the Python bridge, credentials, and Java/Python relay interop test suite:
+To build your own signed APK for manual pairing or an upgrade, install the required Android SDK packages and run the build script.
 
 ```sh
-python3 -m unittest discover -s tests -v
-```
-
-Run the Cloudflare Worker + Durable Object Miniflare tests (install dependencies once with `npm ci --prefix relay` if needed):
-
-```sh
-npm test --prefix relay
-```
-
-Build and sign the standalone release APK (unsigned enrollment; requires Android SDK Platform 35, Build Tools 36.0.0, and **JDK 17 or 21** — Gradle 9.5 does not run on JDK 26+):
-
-```sh
+sdkmanager "platform-tools" "platforms;android-35" "build-tools;36.0.0"
 ./watch/build.sh
-# Or when your default system JDK is 26+:
-T3_WATCH_JAVA_HOME=/path/to/jdk-21 ./watch/build.sh
 ```
 
-Preview the reference watch screens locally by opening [`watch-preview/gallery.html`](watch-preview/gallery.html) in a browser.
+The default output is `watch/build/t3-code-watch.apk`. The build script resolves the SDK through `ANDROID_SDK_ROOT`, `ANDROID_HOME`, then `$HOME/Android/Sdk`. `T3_WATCH_JAVA_HOME` selects the JDK used by Gradle. `T3_ANDROID_BUILD_TOOLS` overrides `36.0.0`, and `T3_WATCH_APK` overrides the output path. Keep the local signing files under `${XDG_STATE_HOME:-$HOME/.local/state}/t3-watch-bridge/signing` for upgrades of your own builds.
 
-## License
+`install-watch.sh` sets `T3_WATCH_ENROLLMENT_FILE` and `T3_WATCH_APK` for its private build. When an enrollment file is supplied, `build.sh` requires an output path other than the default APK. It sets the Gradle inputs `T3_WATCH_BUILD_DIR` and `T3_WATCH_ASSET_DIR` to keep the enrollment build in temporary storage.
 
-Released under the [MIT License](LICENSE).
+## Pairing Your Wear OS Watch
+
+### Connect ADB to the watch
+
+Enable developer options, ADB debugging and Wireless debugging on the watch. On a network shared by the watch and your ADB computer, choose **Pair new device**. Use the pairing port shown with the code, then the connection port shown on the main Wireless debugging screen.
+
+```sh
+adb pair WATCH_IP:PAIRING_PORT
+adb connect WATCH_IP:CONNECTION_PORT
+adb devices -l
+```
+
+Replace `WATCH_SERIAL` in the commands below with the watch entry from `adb devices -l`. See the [Android wireless debugging guide](https://developer.android.com/training/wearables/get-started/debug-wifi) for device-specific troubleshooting.
+
+### Option A. Build and pair automatically
+
+Run the installer with your watch serial. Use the form without an endpoint when the relay is configured, or supply the bridge's explicit HTTPS endpoint for LAN pairing.
+
+```sh
+# Use the configured relay or the bridge's saved default endpoint.
+./scripts/install-watch.sh WATCH_SERIAL
+
+# Alternative for direct LAN pairing. Replace HOST_IPV4 with the bridge host's address.
+./scripts/install-watch.sh WATCH_SERIAL https://HOST_IPV4:38463
+```
+
+Run one of the two commands. The script verifies that the ADB target reports Wear OS, creates a temporary APK with a private enrollment code, and installs it. Open **T3 Code Watch** within 15 minutes to complete the exchange. Set `T3_WATCH_CTL` only if the installer needs a different `t3-watchctl` executable.
+
+### Option B. Install an APK and pair manually
+
+```sh
+adb -s WATCH_SERIAL install -r /path/to/t3-code-watch.apk
+
+# Use the configured relay, if present.
+~/.local/bin/t3-watchctl pair
+
+# Alternative for direct LAN pairing.
+~/.local/bin/t3-watchctl pair --lan --endpoint https://HOST_IPV4:38463
+```
+
+Generate one pairing code and paste the entire `t3watch://pair?...` URI into the watch app within 15 minutes. Treat the URI as private. Add `--read-only` to the chosen `pair` command for a status watch. It can inspect quota, approval and thread status. Reading chat, approving or denying commands, and editing thread settings require a standard pairing.
+
+Allow notifications if you want wrist alerts. When the app shows **Connected**, you can switch off Wireless debugging. The app connects through the paired LAN endpoint or relay during normal use.
+
+### Upgrade or migrate a pairing
+
+- **Upgrade:** Install the updated APK with `adb -s WATCH_SERIAL install -r /path/to/t3-code-watch.apk`. A matching signing key preserves app data and pairing. Continue using the same signing source for upgrades. A GitHub release build and a self-built APK may use different keys.
+- **Move a source-built LAN installation to the relay:** Enable the relay, rerun `./scripts/install-watch.sh WATCH_SERIAL` without an endpoint, then open the app and choose **Switch to relay**. The app keeps the old pairing until the new one succeeds.
+- **Chat compatibility:** Update the host bridge and the watch app for chat. Run `./scripts/install-host.sh` from the updated checkout and upgrade a watch APK signed by the same key.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Watch is missing from ADB | Verify both devices are on the same Wi-Fi network and use the current connection port. Watch firmware or Wi-Fi may isolate peers. Check `adb devices -l` for stale or duplicate entries. |
+| Watch cannot reach the LAN bridge | Use the Linux host's reachable IPv4 address and bridge port. Run `~/.local/bin/t3-watchctl doctor` and `systemctl --user status t3-watch-bridge.service`. With a relay enabled, choose `--lan` or `--bind` if you also need direct access. Allow the port through any local firewall for your private network. |
+| Relay works intermittently or shows offline | Keep the Linux host and T3 Code awake and online. Check `doctor` and `journalctl --user -u t3-watch-bridge.service -n 50` for the bridge's connection state. Verify the watch clock if an error mentions clock skew. |
+| Pairing URI expires or is rejected | Generate a fresh URI and finish enrollment within 15 minutes. For LAN pairing, confirm you used the current host address and port. |
+| APK update reports a signature mismatch | Install an APK from the same signing source as the existing app. Changing signing sources requires a fresh installation and pairing. |
+| Direct HTTPS certificate expired | Run `~/.local/bin/t3-watchctl init --renew` and `systemctl --user restart t3-watch-bridge.service`. Renewal retains the existing key and its SPKI pin. A legacy pairing that still uses a certificate fingerprint may need to be paired again. |
+| Usage limits are missing | `doctor` shows which provider windows T3 Code can report. The Antigravity fallback probe uses `agy -p /usage --output-format json` only for a supported, authenticated personal OAuth setup and accepts a zero-turn response. |
+| Chat is unavailable | Verify the watch uses a standard pairing, the thread is available in T3 Code, and the bridge and APK both support chat. |
+| Background alerts arrive late | Check the watch's notification permission and **Settings → Alerts**. The background job requests a 15-minute interval, and Wear OS controls when it runs. Open the app for an immediate check. |
+
+## Bridge CLI reference
+
+| Command | What it does |
+| --- | --- |
+| `t3-watchctl init [--bind IP] [--port PORT] [--endpoint URL] [--lan] [--renew]` | Configure the listener and advertised endpoint. `--renew` replaces a LAN certificate using its existing private key. |
+| `t3-watchctl serve` | Run the bridge and start the outbound relay client when configured. |
+| `t3-watchctl pair [--label NAME] [--lan] [--endpoint URL] [--read-only]` | Issue a 15-minute pairing URI. `--lan` or an explicit endpoint selects a direct connection. Use `--label` to name the watch in the device list. |
+| `t3-watchctl devices` | List device IDs, labels, access level and UTC timestamps. |
+| `t3-watchctl revoke ID_OR_LABEL` | Revoke a watch by ID or revoke watches and pending enrollment codes by label. |
+| `t3-watchctl relay prepare FILE` | Stage Worker secrets in a private file. |
+| `t3-watchctl relay set-url URL` | Save the deployed relay HTTPS origin. |
+| `t3-watchctl doctor` | Check local T3 Code access, quota status, TLS certificate lifetime and relay reachability. |
+
+See the [bridge CLI](bridge/__main__.py), [HTTPS routes](bridge/server.py), [relay transport](bridge/relay.py) and [Worker](relay/worker.mjs) for the wire details.
+
+## Development
+
+The project contains [Java Wear OS sources](watch/src/), the [Python bridge](bridge/), the [Cloudflare Worker](relay/worker.mjs), and [setup scripts](scripts/). Run the checks below from the repository root with Python 3.11+, a JDK on `PATH` for Java relay interoperability tests, and Node.js 24 for the Worker tests.
+
+```sh
+python3 -m pip install -e .
+python3 -m unittest discover -s tests -v
+npm ci --prefix relay
+npm test --prefix relay
+./watch/build.sh
+```
+
+The [MIT license](LICENSE) applies to the project.

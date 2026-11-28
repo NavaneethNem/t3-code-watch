@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>T3 Code Watch | Wear OS companion for T3 Code</title>
+  <meta name="description" content="Open-source Wear OS app for T3 Code. Read agent messages, review command approvals, and track model usage over Wi-Fi or LTE.">
+  <meta name="robots" content="index, follow, max-image-preview:large">
+  <link rel="canonical" href="https://navaneethnem.github.io/t3-code-watch/">
+  <meta name="theme-color" content="#101625">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="T3 Code Watch">
+  <meta property="og:title" content="T3 Code Watch | Wear OS companion for T3 Code">
+  <meta property="og:description" content="Open-source Wear OS app for T3 Code. Read agent messages, review command approvals, and track model usage over Wi-Fi or LTE.">
+  <meta property="og:url" content="https://navaneethnem.github.io/t3-code-watch/">
+  <meta property="og:image" content="https://navaneethnem.github.io/t3-code-watch/watch-preview.jpg">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Two sample T3 Code Watch screens showing a pending command and model usage limits.">
+  <meta name="twitter:card" content="summary_large_image">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "T3 Code Watch",
+      "url": "https://navaneethnem.github.io/t3-code-watch/",
+      "description": "Open-source Wear OS app for T3 Code. Read agent messages, review command approvals, and track model usage over Wi-Fi or LTE.",
+      "operatingSystem": "Wear OS (Android API level 30 or later)",
+      "applicationCategory": "DeveloperApplication",
+      "isAccessibleForFree": true,
+      "offers": { "@type": "Offer", "price": 0, "priceCurrency": "USD" },
+      "sameAs": "https://github.com/NavaneethNem/t3-code-watch",
+      "softwareRequirements": "A Linux host running T3 Code and the T3 Code Watch bridge",
+      "screenshot": "https://navaneethnem.github.io/t3-code-watch/watch-preview.jpg",
+      "license": "https://github.com/NavaneethNem/t3-code-watch/blob/main/LICENSE",
+      "releaseNotes": "https://github.com/NavaneethNem/t3-code-watch/releases",
+      "isBasedOn": {
+        "@type": "SoftwareSourceCode",
+        "name": "T3 Code Watch source code",
+        "codeRepository": "https://github.com/NavaneethNem/t3-code-watch"
+      }
+    }
+  </script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --background: #101625;
+      --text: #f1f3ff;
+      --muted: #bbc6da;
+      --line: #3a455a;
+      --accent: #ffcf84;
+      --focus: #8fddff;
+      font: 100%/1.6 system-ui, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--background);
+      color: var(--text);
+    }
+
+    .shell {
+      width: min(100% - 2.5rem, 72rem);
+      margin-inline: auto;
+    }
+
+    a {
+      color: inherit;
+      text-underline-offset: .22em;
+    }
+
+    a:hover { color: var(--accent); }
+
+    a:focus-visible {
+      outline: .2rem solid var(--focus);
+      outline-offset: .25rem;
+    }
+
+    h1, h2, h3, p, figure { margin: 0; }
+
+    .hero {
+      display: grid;
+      grid-template-columns: 1fr 1.15fr;
+      align-items: center;
+      gap: clamp(1.5rem, 4vw, 4rem);
+      padding-block: clamp(2.75rem, 8vw, 6rem);
+    }
+
+    h1 {
+      font-size: clamp(2.75rem, 6vw, 5.25rem);
+      line-height: .98;
+      letter-spacing: -.058em;
+      text-wrap: balance;
+    }
+
+    .intro {
+      max-width: 35ch;
+      margin-top: 1.25rem;
+      font-size: clamp(1.0625rem, 2vw, 1.25rem);
+    }
+
+    p { color: var(--muted); }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: .75rem;
+      margin-top: 1.5rem;
+    }
+
+    .actions a {
+      display: inline-flex;
+      align-items: center;
+      min-height: 2.875rem;
+      padding: .5rem 1rem;
+      border: 1px solid var(--line);
+      border-radius: .5rem;
+      font-weight: 650;
+      text-decoration: none;
+    }
+
+    .actions a:hover { border-color: var(--accent); }
+
+    .actions .primary {
+      color: var(--background);
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .actions .primary:hover { background: #ffe0ab; }
+
+    figure img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border: 1px solid var(--line);
+      border-radius: 1.125rem;
+    }
+
+    figcaption {
+      margin-top: .5rem;
+      color: var(--muted);
+      font-size: .875rem;
+    }
+
+    section, footer {
+      border-top: 1px solid var(--line);
+      padding-block: 2rem;
+    }
+
+    h2 {
+      margin-bottom: 1.25rem;
+      font-size: clamp(1.65rem, 3vw, 2.15rem);
+      line-height: 1.15;
+      letter-spacing: -.035em;
+    }
+
+    h3 {
+      margin-bottom: .3rem;
+      font-size: 1.125rem;
+      line-height: 1.3;
+    }
+
+    .features {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.5rem 3rem;
+      padding: 0;
+      margin: 0;
+      list-style: none;
+    }
+
+    .features li {
+      border-left: 2px solid var(--line);
+      padding-inline-start: 1rem;
+    }
+
+    section p { max-width: 62ch; }
+
+    .architecture p + p { margin-top: .85rem; }
+
+    footer a { display: inline-block; }
+
+    @media (max-width: 47rem) {
+      .hero { grid-template-columns: 1fr; }
+      .hero figure { max-width: 36rem; }
+    }
+
+    @media (max-width: 32rem) {
+      .features { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <div>
+        <h1>T3 Code Watch</h1>
+        <p class="intro">An open-source Wear OS app for T3 Code. Read agent messages, review command approvals, and check model limits from your wrist.</p>
+        <nav class="actions" aria-label="Project links">
+          <a class="primary" href="https://github.com/NavaneethNem/t3-code-watch">GitHub repository</a>
+          <a href="https://github.com/NavaneethNem/t3-code-watch/releases">Releases</a>
+        </nav>
+      </div>
+      <figure>
+        <img src="watch-preview.jpg" width="1200" height="630" alt="Two T3 Code Watch screens showing a pending command and model usage limits.">
+        <figcaption>Watch preview with sample data</figcaption>
+      </figure>
+    </header>
+
+    <section aria-labelledby="features">
+      <h2 id="features">What you can do</h2>
+      <ul class="features" role="list">
+        <li>
+          <h3>Review commands</h3>
+          <p>Check a pending shell command and its workspace, then approve it once or deny it with a separate confirmation.</p>
+        </li>
+        <li>
+          <h3>Read thread messages</h3>
+          <p>With a standard pairing, read recent user and agent messages from active or recently settled threads.</p>
+        </li>
+        <li>
+          <h3>Track usage and alerts</h3>
+          <p>See model quota and reset times. Add a Wear OS Tile or watch-face complication for at-a-glance status, and get local alerts for pending approvals and quota thresholds.</p>
+        </li>
+        <li>
+          <h3>Manage threads</h3>
+          <p>Switch a thread’s model and thinking level for the next turn, or change its permission mode.</p>
+        </li>
+      </ul>
+    </section>
+
+    <section class="architecture" aria-labelledby="architecture">
+      <h2 id="architecture">How it connects</h2>
+      <p>The Wear OS app talks to a local HTTPS bridge on your Linux host. The bridge connects to T3 Code over loopback and keeps the T3 Code credential on the host.</p>
+      <p>On your local network, the watch connects directly over pinned TLS. For remote access over Wi-Fi or LTE, you can deploy a zero-knowledge relay on Cloudflare Workers. It forwards end-to-end encrypted requests and responses between the watch and bridge.</p>
+    </section>
+
+    <footer>
+      <a href="https://github.com/NavaneethNem/t3-code-watch#installation--setup">Setup instructions on GitHub</a>
+    </footer>
+  </main>
+</body>
+</html>

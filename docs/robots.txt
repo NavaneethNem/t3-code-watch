@@ -1,0 +1,5 @@
+# Project sitemap reference. Google reads robots.txt at the host root.
+User-agent: *
+Allow: /t3-code-watch/
+
+Sitemap: https://navaneethnem.github.io/t3-code-watch/sitemap.xml
